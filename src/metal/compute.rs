@@ -3036,7 +3036,18 @@ mod tests {
 
     #[test]
     fn test_metal_shader_compilation() {
-        // Only on macOS
+        // Only on macOS, and only when the Metal shader compiler is installed
+        // (recent Xcode versions ship it as a separate "Metal Toolchain" download;
+        // without it ssd-llm falls back to CPU kernels).
+        let metal_toolchain = std::process::Command::new("xcrun")
+            .args(["-sdk", "macosx", "metal", "--version"])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if !metal_toolchain {
+            eprintln!("skipping: Metal toolchain not installed (xcodebuild -downloadComponent MetalToolchain)");
+            return;
+        }
         if MetalCompute::is_available() {
             let metal = MetalCompute::new().unwrap();
             assert!(
