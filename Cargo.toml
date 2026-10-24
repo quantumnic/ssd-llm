@@ -4,7 +4,7 @@ version = "1.39.0"
 edition = "2021"
 description = "Run 70B+ LLMs on Apple Silicon by using SSD as extended memory"
 license = "MIT"
-repository = "https://github.com/redbasecap-buiss/ssd-llm"
+repository = "https://github.com/quantumnic/ssd-llm"
 keywords = ["llm", "apple-silicon", "inference", "ssd", "mmap"]
 categories = ["science", "command-line-utilities"]
 
