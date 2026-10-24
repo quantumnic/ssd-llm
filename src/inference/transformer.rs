@@ -708,8 +708,7 @@ pub fn generate(
 
     // Generation phase (decode)
     let decode_start = Instant::now();
-    let mut pos = tokens.len();
-    for _ in 0..config.max_tokens {
+    for pos in tokens.len()..tokens.len() + config.max_tokens {
         if kv_cache.is_full() {
             info!("KV cache full at seq_len={}, stopping", pos);
             break;
@@ -801,7 +800,6 @@ pub fn generate(
             &prefetcher,
             None,
         )?;
-        pos += 1;
     }
 
     let decode_time = decode_start.elapsed();

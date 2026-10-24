@@ -292,19 +292,15 @@ impl JsonValidator {
                 // Let's add a flag.
                 true
             }
-            '}' => {
-                if self.stack.last() == Some(&Container::Object) {
-                    self.stack.pop();
-                    self.depth -= 1;
-                    if self.stack.is_empty() {
-                        self.state = JsonState::Done;
-                    } else {
-                        self.state = JsonState::AfterValue;
-                    }
-                    true
+            '}' if self.stack.last() == Some(&Container::Object) => {
+                self.stack.pop();
+                self.depth -= 1;
+                if self.stack.is_empty() {
+                    self.state = JsonState::Done;
                 } else {
-                    false
+                    self.state = JsonState::AfterValue;
                 }
+                true
             }
             _ => false,
         }

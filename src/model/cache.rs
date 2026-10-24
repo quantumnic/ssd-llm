@@ -230,7 +230,7 @@ impl AdaptiveLayerPinner {
             .map(|(&idx, &count)| (idx, count))
             .collect();
 
-        candidates.sort_by(|a, b| b.1.cmp(&a.1));
+        candidates.sort_by_key(|&(_, count)| std::cmp::Reverse(count));
         candidates
             .into_iter()
             .take(self.max_pinned)

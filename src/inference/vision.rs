@@ -738,14 +738,11 @@ fn decode_png_rgb(data: &[u8]) -> Result<(Vec<u8>, usize, usize)> {
                     filtered_row[i] = filtered_row[i].wrapping_add(filtered_row[i - channels]);
                 }
             }
-            2 => {
+            2 if y > 0 => {
                 // Up
-                if y > 0 {
-                    let prev_start = (y - 1) * stride + 1;
-                    for i in 0..filtered_row.len() {
-                        filtered_row[i] =
-                            filtered_row[i].wrapping_add(decompressed[prev_start + i]);
-                    }
+                let prev_start = (y - 1) * stride + 1;
+                for i in 0..filtered_row.len() {
+                    filtered_row[i] = filtered_row[i].wrapping_add(decompressed[prev_start + i]);
                 }
             }
             _ => {} // Average, Paeth — skip for minimal implementation
