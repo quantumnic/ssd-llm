@@ -3,3 +3,5 @@ Cargo.lock
 *.gguf
 *.bin
 .DS_Store
+!tests/fixtures/**
+research_notes/

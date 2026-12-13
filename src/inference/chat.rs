@@ -5,11 +5,9 @@
 //! template format based on model detection.
 
 use crate::api::openai::{ChatMessage, Role};
-use crate::inference::chat_template::{format_chat, ChatTemplateFormat};
+use crate::inference::chat_template::{apply_chat_template, format_chat, ChatTemplateFormat};
+use crate::inference::engine::Engine;
 use crate::inference::transformer::{self, InferenceConfig};
-use crate::model::cache::LayerCache;
-use crate::model::gguf::GgufFile;
-use crate::ssd::streamer::SsdStreamer;
 use anyhow::Result;
 use std::io::{self, BufRead, Write};
 
@@ -20,7 +18,8 @@ pub struct ChatConfig {
     pub top_p: f32,
     pub max_tokens: usize,
     pub system_prompt: Option<String>,
-    pub template: ChatTemplateFormat,
+    /// Force a built-in format. `None` uses the model's own chat template.
+    pub template: Option<ChatTemplateFormat>,
     pub repetition_penalty: f32,
     pub frequency_penalty: f32,
     pub presence_penalty: f32,
@@ -34,7 +33,7 @@ impl Default for ChatConfig {
             top_p: 0.9,
             max_tokens: 512,
             system_prompt: None,
-            template: ChatTemplateFormat::ChatML,
+            template: None,
             repetition_penalty: 1.1,
             frequency_penalty: 0.0,
             presence_penalty: 0.0,
@@ -43,12 +42,10 @@ impl Default for ChatConfig {
 }
 
 /// Run an interactive chat session
-pub fn run_interactive(
-    gguf: &GgufFile,
-    streamer: &SsdStreamer,
-    cache: &mut LayerCache,
-    config: &ChatConfig,
-) -> Result<()> {
+pub fn run_interactive(engine: &Engine, model_name: &str, config: &ChatConfig) -> Result<()> {
+    // One session for the whole conversation: each turn only evaluates the
+    // tokens that were added since the previous one.
+    let mut session = engine.new_session();
     let mut history: Vec<ChatMessage> = Vec::new();
 
     // Add system prompt if provided
@@ -59,17 +56,15 @@ pub fn run_interactive(
         });
     }
 
-    let template_stops = config.template.stop_sequences();
-
-    println!("╭──────────────────────────────────────────╮");
-    println!("│  ssd-llm interactive chat                │");
-    println!("│  Type /help for commands, /quit to exit  │");
-    println!(
-        "│  Template: {:?}{} │",
-        config.template,
-        " ".repeat(22 - format!("{:?}", config.template).len())
-    );
-    println!("╰──────────────────────────────────────────╯");
+    let template_label = match config.template {
+        Some(t) => format!("{:?}", t),
+        None if engine.gguf().get_str("tokenizer.chat_template").is_some() => {
+            "model's own".to_string()
+        }
+        None => "auto".to_string(),
+    };
+    println!("ssd-llm interactive chat — /help for commands, /quit to exit");
+    println!("Chat template: {}", template_label);
     println!();
 
     let stdin = io::stdin();
@@ -114,33 +109,32 @@ pub fn run_interactive(
             content: input,
         });
 
-        // Format prompt with chat template
-        let prompt = format_chat(&history, config.template);
+        // Format the whole conversation with the chat template
+        let (prompt, template_stops) = match config.template {
+            Some(t) => (format_chat(&history, t), t.stop_sequences()),
+            None => {
+                let r = apply_chat_template(engine, &history, model_name);
+                (r.prompt, r.stop_sequences)
+            }
+        };
 
-        // Build inference config
         let inf_config = InferenceConfig {
             temperature: config.temperature,
             top_k: config.top_k,
             top_p: config.top_p,
             max_tokens: config.max_tokens,
-            stop_sequences: template_stops.clone(),
+            stop_sequences: template_stops,
             repetition_penalty: config.repetition_penalty,
             frequency_penalty: config.frequency_penalty,
             presence_penalty: config.presence_penalty,
-            tfs_z: 0.0,
-            mirostat: 0,
-            mirostat_tau: 5.0,
-            mirostat_eta: 0.1,
-            grammar: String::new(),
-            min_p: 0.0,
-            seed: None,
+            ..InferenceConfig::default()
         };
 
         // Generate response with streaming output
         print!("\x1b[1;36massistant>\x1b[0m ");
         io::stdout().flush()?;
 
-        match transformer::generate_streaming(gguf, streamer, cache, &prompt, &inf_config) {
+        match transformer::generate_streaming(engine, &mut session, &prompt, &inf_config) {
             Ok(mut gen) => {
                 let mut response = String::new();
                 let start = std::time::Instant::now();
@@ -242,8 +236,8 @@ fn handle_command(cmd: &str, history: &mut Vec<ChatMessage>, config: &ChatConfig
                         Role::Assistant => "\x1b[1;36m",
                         Role::Tool => "\x1b[1;35m",
                     };
-                    let preview = if msg.content.len() > 80 {
-                        format!("{}...", &msg.content[..77])
+                    let preview = if msg.content.chars().count() > 80 {
+                        format!("{}...", msg.content.chars().take(77).collect::<String>())
                     } else {
                         msg.content.clone()
                     };
@@ -326,7 +320,7 @@ mod tests {
         let config = ChatConfig::default();
         assert_eq!(config.temperature, 0.7);
         assert_eq!(config.max_tokens, 512);
-        assert_eq!(config.template, ChatTemplateFormat::ChatML);
+        assert_eq!(config.template, None);
     }
 
     #[test]

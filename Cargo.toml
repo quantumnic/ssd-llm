@@ -1,12 +1,16 @@
 [package]
 name = "ssd-llm"
-version = "1.39.0"
+version = "2.0.0"
 edition = "2021"
 description = "Run 70B+ LLMs on Apple Silicon by using SSD as extended memory"
 license = "MIT"
 repository = "https://github.com/quantumnic/ssd-llm"
 keywords = ["llm", "apple-silicon", "inference", "ssd", "mmap"]
 categories = ["science", "command-line-utilities"]
+
+[lib]
+name = "ssd_llm"
+path = "src/lib.rs"
 
 [[bin]]
 name = "ssd-llm"
@@ -25,6 +29,14 @@ libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "1"
+# Parallel matrix-vector products in the CPU inference path
+rayon = "1"
+# Unicode general categories (\p{L}, \p{N}, \p{P}) for BPE pre-tokenization
+unicode-properties = "0.1"
+# Renders the Jinja chat template stored in GGUF metadata
+minijinja = { version = "2", features = ["json", "loop_controls"] }
+# Python string/dict methods (.strip(), .items(), ...) that chat templates call
+minijinja-contrib = { version = "2", features = ["pycompat"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 metal = "0.29"

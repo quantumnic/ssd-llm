@@ -3,6 +3,8 @@
 //! Algorithm (Leviathan et al., 2023; Chen et al., 2023):
 //! 1. Draft model generates K candidate tokens autoregressively (cheap)
 //! 2. Target model verifies all K tokens in a single batched forward pass
+//!    (one walk over its layers, so its weights are read from SSD once per
+//!    round instead of once per token)
 //! 3. Accept tokens left-to-right until first rejection
 //! 4. On rejection, resample from adjusted distribution: max(0, p_target - p_draft)
 //! 5. Accepted tokens = "free" — they cost only the draft model's compute
@@ -10,8 +12,6 @@
 //! For ssd-llm this is especially powerful: the draft model (e.g. 1B) fits in RAM
 //! while the target model (e.g. 70B) streams from SSD. Speculative decoding reduces
 //! the number of expensive SSD-streaming forward passes.
-
-use crate::inference::kv_cache::KvCache;
 
 /// Adaptive draft length controller
 /// Adjusts K based on rolling acceptance rate to optimize throughput.
@@ -76,11 +76,7 @@ impl AdaptiveDrafter {
     }
 }
 
-use crate::inference::tokenizer::SimpleTokenizer;
-use crate::model::cache::LayerCache;
-use crate::model::gguf::GgufFile;
-use crate::ssd::prefetch::{PrefetchStrategy, Prefetcher};
-use crate::ssd::streamer::SsdStreamer;
+use crate::inference::engine::{Engine, Output};
 use anyhow::{bail, Result};
 use std::time::Instant;
 use tracing::{debug, info};
@@ -112,57 +108,6 @@ pub struct SpeculativeResult {
     pub acceptance_rate: f64,
     /// Number of target model forward passes (= speculation rounds + resamples)
     pub target_forward_passes: usize,
-}
-
-/// Single forward pass through a model, returning logits
-fn forward_single(
-    gguf: &GgufFile,
-    streamer: &SsdStreamer,
-    layer_cache: &mut LayerCache,
-    kv_cache: &mut KvCache,
-    token_id: u32,
-    position: usize,
-    prefetcher: &Prefetcher,
-) -> Result<(Vec<f32>, Vec<f32>)> {
-    let n_embd = gguf.n_embd() as usize;
-    let vocab_size = gguf.vocab_size() as usize;
-
-    // Embed token
-    let mut hidden_state = vec![0.0f32; n_embd];
-    if let Ok(embeddings) = streamer.load_named_tensor_f32(gguf, "token_embd.weight") {
-        let start = token_id as usize * n_embd;
-        let end = start + n_embd;
-        if end <= embeddings.len() {
-            hidden_state = embeddings[start..end].to_vec();
-        }
-    }
-
-    // Run through all layers
-    crate::inference::transformer::forward_pass_pub(
-        gguf,
-        streamer,
-        layer_cache,
-        kv_cache,
-        &mut hidden_state,
-        position,
-        prefetcher,
-    )?;
-
-    // Project to logits
-    let mut final_hidden = hidden_state.clone();
-    if let Ok(norm_w) = streamer.load_named_tensor_f32(gguf, "output_norm.weight") {
-        crate::metal::compute::rmsnorm_f32_fast(&mut final_hidden, &norm_w, 1e-5);
-    }
-
-    let logits = if let Ok(output_weight) = streamer.load_named_tensor_f32(gguf, "output.weight") {
-        crate::metal::compute::matvec_f32_simd(&output_weight, &final_hidden, vocab_size, n_embd)
-    } else if let Ok(embd_weight) = streamer.load_named_tensor_f32(gguf, "token_embd.weight") {
-        crate::metal::compute::matvec_f32_simd(&embd_weight, &final_hidden, vocab_size, n_embd)
-    } else {
-        vec![0.0f32; vocab_size]
-    };
-
-    Ok((logits, hidden_state))
 }
 
 /// Compute probability distribution from logits with temperature
@@ -223,819 +168,234 @@ impl XorShift64 {
     }
 }
 
-/// Run speculative decoding with a draft model
+/// Run speculative decoding: `draft` proposes tokens, `target` verifies each
+/// round of proposals in one batched pass.
 ///
-/// The draft model runs autoregressively to propose K tokens.
-/// The target model then verifies them, accepting a prefix and
-/// resampling the first rejected position.
+/// The output distribution equals sampling from `target` at the configured
+/// temperature (top-k/top-p are not applied in this mode). At temperature 0
+/// the result is exactly the target model's greedy output.
 pub fn generate_speculative(
-    // Target (large) model
-    target_gguf: &GgufFile,
-    target_streamer: &SsdStreamer,
-    target_cache: &mut LayerCache,
-    // Draft (small) model
-    draft_gguf: &GgufFile,
-    draft_streamer: &SsdStreamer,
-    draft_cache: &mut LayerCache,
-    // Shared
+    target: &Engine,
+    draft: &Engine,
     prompt: &str,
     config: &SpeculativeConfig,
 ) -> Result<SpeculativeResult> {
-    let t_n_embd = target_gguf.n_embd() as usize;
-    let t_n_layers = target_gguf.n_layers();
-    let t_n_head = target_gguf.n_head() as usize;
-    let t_n_head_kv = target_gguf.n_head_kv() as usize;
-    let t_head_dim = t_n_embd / t_n_head;
-    let t_vocab_size = target_gguf.vocab_size() as usize;
-    let t_n_ctx = target_gguf.n_ctx() as usize;
-
-    let d_n_embd = draft_gguf.n_embd() as usize;
-    let d_n_layers = draft_gguf.n_layers();
-    let d_n_head = draft_gguf.n_head() as usize;
-    let d_n_head_kv = draft_gguf.n_head_kv() as usize;
-    let d_head_dim = d_n_embd / d_n_head;
-    let d_vocab_size = draft_gguf.vocab_size() as usize;
-    let d_n_ctx = draft_gguf.n_ctx() as usize;
-
-    if t_n_embd == 0 || d_n_embd == 0 {
-        bail!("Invalid model dimensions");
-    }
-
-    // Vocab sizes should match (same tokenizer family)
-    if t_vocab_size != d_vocab_size {
-        info!(
-            "Warning: vocab size mismatch (target={}, draft={}), using min",
-            t_vocab_size, d_vocab_size
+    if target.params().n_vocab != draft.params().n_vocab {
+        bail!(
+            "draft model vocabulary ({} tokens) does not match the target's ({})",
+            draft.params().n_vocab,
+            target.params().n_vocab
         );
     }
-    let vocab_size = t_vocab_size.min(d_vocab_size);
-
-    info!(
-        "Speculative decoding: target={}L/{}d, draft={}L/{}d, K={}",
-        t_n_layers, t_n_embd, d_n_layers, d_n_embd, config.draft_ahead
-    );
-
-    let target_prefetcher = Prefetcher::new(PrefetchStrategy::LookAhead(2));
-    let draft_prefetcher = Prefetcher::new(PrefetchStrategy::LookAhead(2));
-
-    // Initialize KV caches
-    let mut target_kv = KvCache::new(t_n_layers as usize, t_n_head_kv, t_head_dim, t_n_ctx);
-    let mut draft_kv = KvCache::new(d_n_layers as usize, d_n_head_kv, d_head_dim, d_n_ctx);
-
-    // Use target model's tokenizer
-    let tokenizer = SimpleTokenizer::from_gguf(target_gguf);
-    let tokens = tokenizer.encode(prompt);
-    let prompt_len = tokens.len();
-    info!("Prompt tokens: {}", prompt_len);
-
-    let start = Instant::now();
-
-    // Batch prefill both models with prompt (load embeddings once per model)
-    {
-        let _t_n_embd_sz = target_gguf.n_embd() as usize;
-        let _d_n_embd_sz = draft_gguf.n_embd() as usize;
-        let _t_emb = target_streamer
-            .load_named_tensor_f32(target_gguf, "token_embd.weight")
-            .ok();
-        let _d_emb = draft_streamer
-            .load_named_tensor_f32(draft_gguf, "token_embd.weight")
-            .ok();
-
-        for (pos, &token_id) in tokens.iter().enumerate() {
-            // Target prefill
-            forward_single(
-                target_gguf,
-                target_streamer,
-                target_cache,
-                &mut target_kv,
-                token_id,
-                pos,
-                &target_prefetcher,
-            )?;
-            // Draft prefill
-            forward_single(
-                draft_gguf,
-                draft_streamer,
-                draft_cache,
-                &mut draft_kv,
-                token_id,
-                pos,
-                &draft_prefetcher,
-            )?;
-        }
+    let tok = target.tokenizer();
+    let prompt_tokens = tok.encode(prompt);
+    if prompt_tokens.is_empty() {
+        bail!("prompt is empty after tokenization");
     }
+    let n_ctx = target.params().n_ctx.min(draft.params().n_ctx);
+    if prompt_tokens.len() >= n_ctx {
+        bail!(
+            "prompt has {} tokens but the context size is {}",
+            prompt_tokens.len(),
+            n_ctx
+        );
+    }
+    let n_vocab = target.params().n_vocab;
+    let greedy = config.temperature < 1e-6;
+    let temp = config.temperature;
 
-    let prefill_time = start.elapsed();
-    info!(
-        "Prefill (batch): {} tokens in {:.2}ms",
-        prompt_len,
-        prefill_time.as_millis()
-    );
+    let mut t_sess = target.new_session();
+    let mut d_sess = draft.new_session();
+    let start = Instant::now();
+    let mut target_logits = target.eval(&mut t_sess, &prompt_tokens, Output::LastLogits)?;
+    let mut draft_logits = draft.eval(&mut d_sess, &prompt_tokens, Output::LastLogits)?;
+    let mut target_passes = 1usize;
 
-    let decode_start = Instant::now();
-    let mut generated_tokens: Vec<u32> = Vec::new();
     let mut rng = XorShift64::new();
-    let mut pos = tokens.len();
+    let mut drafter = AdaptiveDrafter::new(config.draft_ahead.max(1), 1, 16);
+    let mut generated: Vec<u32> = Vec::new();
+    // A token already emitted but not yet evaluated by the target; it rides
+    // along at the front of the next verification batch.
+    let mut pending: Option<u32> = None;
     let mut draft_total = 0usize;
     let mut draft_accepted = 0usize;
-    let mut target_passes = 0usize;
 
-    // Adaptive draft length controller
-    let mut drafter = AdaptiveDrafter::new(
-        config.draft_ahead,
-        1,
-        config.draft_ahead * 3, // allow up to 3x initial K
-    );
+    let pick = |logits: &[f32], rng: &mut XorShift64| -> (u32, Vec<f32>) {
+        let probs = logits_to_probs(logits, temp);
+        let id = if greedy {
+            argmax(logits)
+        } else {
+            sample_from_probs(&probs, rng)
+        };
+        (id, probs)
+    };
 
-    // We need to get the initial target logits for the first position after prompt
-    // Run one target forward pass to get logits at end of prompt
-    let last_prompt_token = *tokens.last().unwrap_or(&0);
-
-    while generated_tokens.len() < config.max_tokens {
-        if target_kv.is_full() || draft_kv.is_full() {
-            info!("KV cache full, stopping");
+    'outer: while generated.len() < config.max_tokens {
+        let off = usize::from(pending.is_some());
+        let room = n_ctx.saturating_sub(t_sess.n_past() + off);
+        let want = if config.adaptive {
+            drafter.k()
+        } else {
+            config.draft_ahead.max(1)
+        };
+        let k = want.min(room).min(config.max_tokens - generated.len());
+        if k == 0 {
             break;
         }
 
-        // === DRAFT PHASE ===
-        // Draft model generates K candidate tokens (K is adaptive or fixed)
-        let current_k = if config.adaptive {
-            drafter.k()
-        } else {
-            config.draft_ahead
-        };
-        let _draft_start_pos = pos;
-        let draft_kv_start = draft_kv.seq_len();
-        let _target_kv_start = target_kv.seq_len();
-        let mut draft_tokens: Vec<u32> = Vec::with_capacity(current_k);
-        let mut draft_logits_list: Vec<Vec<f32>> = Vec::with_capacity(current_k);
-
-        // Get the last accepted token to start drafting from
-        let mut current_token = if generated_tokens.is_empty() {
-            last_prompt_token
-        } else {
-            *generated_tokens.last().unwrap()
-        };
-
-        for k in 0..current_k {
-            if draft_kv.is_full() {
+        // 1. Draft k tokens.
+        let d_base = d_sess.n_past();
+        let mut drafts: Vec<u32> = Vec::with_capacity(k);
+        let mut draft_probs: Vec<Vec<f32>> = Vec::with_capacity(k);
+        for _ in 0..k {
+            let (id, probs) = pick(&draft_logits, &mut rng);
+            drafts.push(id);
+            draft_probs.push(probs);
+            if tok.is_eog(id) || d_sess.n_past() >= draft.params().n_ctx {
                 break;
             }
-
-            let (logits, _) = forward_single(
-                draft_gguf,
-                draft_streamer,
-                draft_cache,
-                &mut draft_kv,
-                current_token,
-                pos + k,
-                &draft_prefetcher,
-            )?;
-
-            let probs = logits_to_probs(&logits[..vocab_size], config.temperature);
-            let token_id = sample_from_probs(&probs, &mut rng);
-
-            if token_id == tokenizer.eos_id || token_id == 0 {
-                break;
-            }
-
-            draft_tokens.push(token_id);
-            draft_logits_list.push(logits);
-            current_token = token_id;
+            draft_logits = draft.eval(&mut d_sess, &[id], Output::LastLogits)?;
         }
+        let k = drafts.len();
+        draft_total += k;
 
-        draft_total += draft_tokens.len();
-
-        if draft_tokens.is_empty() {
-            // Draft produced nothing (EOS), do one target pass to confirm
-            let (target_logits, _) = forward_single(
-                target_gguf,
-                target_streamer,
-                target_cache,
-                &mut target_kv,
-                current_token,
-                pos,
-                &target_prefetcher,
-            )?;
-            target_passes += 1;
-
-            let target_probs = logits_to_probs(&target_logits[..vocab_size], config.temperature);
-            let final_token = sample_from_probs(&target_probs, &mut rng);
-
-            // Also advance draft KV to stay in sync
-            let _ = forward_single(
-                draft_gguf,
-                draft_streamer,
-                draft_cache,
-                &mut draft_kv,
-                current_token,
-                pos,
-                &draft_prefetcher,
-            );
-
-            if final_token == tokenizer.eos_id || final_token == 0 {
-                break;
-            }
-            generated_tokens.push(final_token);
-            pos += 1;
-            continue;
-        }
-
-        // === VERIFY PHASE ===
-        // Target model processes the original token + all K draft tokens
-        // We run target forward pass for each draft token position to get logits
-        let mut target_logits_list: Vec<Vec<f32>> = Vec::with_capacity(draft_tokens.len() + 1);
-
-        // Get target logits at starting position (before first draft token)
-        let verify_start_token = if generated_tokens.is_empty() {
-            last_prompt_token
-        } else {
-            *generated_tokens.last().unwrap()
-        };
-
-        let (logits_0, _) = forward_single(
-            target_gguf,
-            target_streamer,
-            target_cache,
-            &mut target_kv,
-            verify_start_token,
-            pos,
-            &target_prefetcher,
-        )?;
-        target_logits_list.push(logits_0);
+        // 2. Verify all of them with one pass over the target.
+        let t_base = t_sess.n_past();
+        let mut batch: Vec<u32> = pending.into_iter().collect();
+        batch.extend_from_slice(&drafts);
+        let all = target.eval(&mut t_sess, &batch, Output::AllLogits)?;
         target_passes += 1;
-
-        // Run target forward pass for each draft token
-        for (k, &draft_tok) in draft_tokens.iter().enumerate() {
-            let (logits, _) = forward_single(
-                target_gguf,
-                target_streamer,
-                target_cache,
-                &mut target_kv,
-                draft_tok,
-                pos + 1 + k,
-                &target_prefetcher,
-            )?;
-            target_logits_list.push(logits);
-            target_passes += 1;
-        }
-
-        // === ACCEPTANCE PHASE ===
-        // For each draft token k, compare p_target(x_k) vs p_draft(x_k)
-        // Accept with probability min(1, p_target / p_draft)
-        let mut n_accepted = 0usize;
-
-        for k in 0..draft_tokens.len() {
-            let draft_probs =
-                logits_to_probs(&draft_logits_list[k][..vocab_size], config.temperature);
-            let target_probs =
-                logits_to_probs(&target_logits_list[k][..vocab_size], config.temperature);
-
-            let token = draft_tokens[k] as usize;
-            let p_draft = if token < draft_probs.len() {
-                draft_probs[token]
+        // Logits that predict draft i (0-based).
+        let logits_for = |i: usize, first: &[f32]| -> Vec<f32> {
+            if i == 0 && off == 0 {
+                first.to_vec()
             } else {
-                0.0
-            };
-            let p_target = if token < target_probs.len() {
-                target_probs[token]
-            } else {
-                0.0
-            };
+                let row = off + i - 1;
+                all[row * n_vocab..(row + 1) * n_vocab].to_vec()
+            }
+        };
 
-            // Accept with probability min(1, p_target / p_draft)
-            let accept_prob = if p_draft > 0.0 {
-                (p_target / p_draft).min(1.0)
+        // 3. Accept a prefix; correct the first rejected position.
+        let mut accepted = 0usize;
+        let mut correction: Option<u32> = None;
+        for i in 0..k {
+            let tl = logits_for(i, &target_logits);
+            let d = drafts[i];
+            let ok = if greedy {
+                argmax(&tl) == d
             } else {
-                0.0
-            };
-            let r = rng.next_f32();
-
-            if r < accept_prob {
-                // Accept this draft token
-                generated_tokens.push(draft_tokens[k]);
-                n_accepted += 1;
-                debug!(
-                    "Accept draft token {} (p_t={:.4}, p_d={:.4}, ratio={:.4})",
-                    draft_tokens[k], p_target, p_draft, accept_prob
-                );
-            } else {
-                // Reject — resample from adjusted distribution: max(0, p_target - p_draft)
-                debug!(
-                    "Reject draft token {} at position {} (p_t={:.4}, p_d={:.4})",
-                    draft_tokens[k], k, p_target, p_draft
-                );
-
-                let mut adjusted: Vec<f32> = target_probs
-                    .iter()
-                    .zip(draft_probs.iter())
-                    .map(|(&pt, &pd)| (pt - pd).max(0.0))
-                    .collect();
-                let adj_sum: f32 = adjusted.iter().sum();
-                if adj_sum > 0.0 {
-                    for p in adjusted.iter_mut() {
-                        *p /= adj_sum;
-                    }
+                let p = logits_to_probs(&tl, temp);
+                let q = &draft_probs[i];
+                let ratio = if q[d as usize] > 0.0 {
+                    p[d as usize] / q[d as usize]
                 } else {
-                    // Fallback to target distribution
-                    adjusted = target_probs.clone();
+                    0.0
+                };
+                if rng.next_f32() < ratio.min(1.0) {
+                    true
+                } else {
+                    // Resample from the residual distribution max(0, p - q).
+                    let mut resid: Vec<f32> = p
+                        .iter()
+                        .zip(q.iter())
+                        .map(|(a, b)| (a - b).max(0.0))
+                        .collect();
+                    let sum: f32 = resid.iter().sum();
+                    if sum > 0.0 {
+                        resid.iter_mut().for_each(|r| *r /= sum);
+                        correction = Some(sample_from_probs(&resid, &mut rng));
+                    } else {
+                        correction = Some(sample_from_probs(&p, &mut rng));
+                    }
+                    false
                 }
-                let resampled = sample_from_probs(&adjusted, &mut rng);
-                if resampled != tokenizer.eos_id && resampled != 0 {
-                    generated_tokens.push(resampled);
-                }
-                break;
-            }
-        }
-
-        // If all K tokens were accepted, sample one bonus token from the last target logits
-        if n_accepted == draft_tokens.len() {
-            let last_target_probs = logits_to_probs(
-                &target_logits_list[draft_tokens.len()][..vocab_size],
-                config.temperature,
-            );
-            let bonus_token = sample_from_probs(&last_target_probs, &mut rng);
-            if bonus_token != tokenizer.eos_id && bonus_token != 0 {
-                generated_tokens.push(bonus_token);
-                n_accepted += 1; // count the bonus
-            }
-        }
-
-        draft_accepted += n_accepted.min(draft_tokens.len());
-
-        // Update adaptive drafter with this round's results
-        if config.adaptive {
-            drafter.update(draft_tokens.len(), n_accepted.min(draft_tokens.len()));
-            debug!(
-                "Adaptive K: {} (acceptance EMA: {:.2})",
-                drafter.k(),
-                drafter.acceptance_rate()
-            );
-        }
-
-        // Rollback KV caches to only include accepted positions
-        let _accepted_positions = pos + generated_tokens.len()
-            - (generated_tokens.len().saturating_sub(
-                generated_tokens.len()
-                    - (generated_tokens.len() - n_accepted.min(generated_tokens.len())),
-            ));
-        // Simpler: we know how many tokens we just added
-        let new_total_pos = prompt_len + generated_tokens.len();
-        // Rollback both KV caches to match actual accepted length
-        target_kv.rollback(new_total_pos);
-        draft_kv.rollback(draft_kv_start); // draft needs full re-sync
-
-        // Re-sync draft KV cache by replaying accepted tokens
-        let draft_replay_start = draft_kv.seq_len();
-        for i in draft_replay_start..new_total_pos {
-            let tok = if i < prompt_len {
-                tokens[i]
-            } else {
-                generated_tokens[i - prompt_len]
             };
-            let _ = forward_single(
-                draft_gguf,
-                draft_streamer,
-                draft_cache,
-                &mut draft_kv,
-                tok,
-                i,
-                &draft_prefetcher,
-            );
-        }
-
-        pos = new_total_pos;
-
-        // Check for EOS in generated tokens
-        if let Some(&last) = generated_tokens.last() {
-            if last == tokenizer.eos_id || last == 0 {
-                generated_tokens.pop(); // remove EOS from output
+            if !ok {
+                if greedy {
+                    correction = Some(argmax(&tl));
+                }
                 break;
             }
+            accepted += 1;
         }
-    }
+        draft_accepted += accepted;
+        drafter.update(k, accepted);
 
-    let decode_time = decode_start.elapsed();
-    let token_count = generated_tokens.len();
-    let tokens_per_sec = if decode_time.as_secs_f64() > 0.0 {
-        token_count as f64 / decode_time.as_secs_f64()
-    } else {
-        0.0
-    };
+        for &d in &drafts[..accepted] {
+            if tok.is_eog(d) {
+                break 'outer;
+            }
+            generated.push(d);
+        }
 
-    let acceptance_rate = if draft_total > 0 {
-        draft_accepted as f64 / draft_total as f64
-    } else {
-        0.0
-    };
-
-    info!(
-        "Speculative decode: {} tokens in {:.2}ms ({:.1} tok/s)",
-        token_count,
-        decode_time.as_millis(),
-        tokens_per_sec
-    );
-    info!(
-        "Draft: {}/{} accepted ({:.1}%), target passes: {} (vs {} without speculation)",
-        draft_accepted,
-        draft_total,
-        acceptance_rate * 100.0,
-        target_passes,
-        token_count
-    );
-    if config.adaptive {
-        info!(
-            "Adaptive draft length: final K={}, EMA acceptance={:.2}",
-            drafter.k(),
-            drafter.acceptance_rate()
+        match correction {
+            None => {
+                // Everything accepted: the last row predicts the next token.
+                let row = off + k - 1;
+                target_logits = all[row * n_vocab..(row + 1) * n_vocab].to_vec();
+                pending = None;
+                if drafts.last().is_some_and(|&d| tok.is_eog(d)) {
+                    break;
+                }
+            }
+            Some(c) => {
+                // Roll both models back to the accepted prefix.
+                target.truncate(&mut t_sess, t_base + off + accepted);
+                draft.truncate(&mut d_sess, d_base + accepted);
+                if tok.is_eog(c) || generated.len() >= config.max_tokens {
+                    break;
+                }
+                generated.push(c);
+                pending = Some(c);
+                if d_sess.n_past() >= draft.params().n_ctx {
+                    break;
+                }
+                draft_logits = draft.eval(&mut d_sess, &[c], Output::LastLogits)?;
+            }
+        }
+        debug!(
+            "speculation round: drafted {}, accepted {}, total {}",
+            k,
+            accepted,
+            generated.len()
         );
     }
 
-    let text = tokenizer.decode(&generated_tokens);
-
+    let elapsed = start.elapsed().as_secs_f64();
+    let token_count = generated.len();
+    info!(
+        "Speculative decode: {} tokens, {}/{} drafts accepted, {} target passes",
+        token_count, draft_accepted, draft_total, target_passes
+    );
     Ok(SpeculativeResult {
-        text,
+        text: tok.decode(&generated),
         token_count,
-        tokens_per_sec,
-        prompt_tokens: prompt_len,
-        kv_cache_bytes: target_kv.size_bytes() + draft_kv.size_bytes(),
+        tokens_per_sec: if elapsed > 0.0 {
+            token_count as f64 / elapsed
+        } else {
+            0.0
+        },
+        prompt_tokens: prompt_tokens.len(),
+        kv_cache_bytes: t_sess.kv_bytes() + d_sess.kv_bytes(),
         draft_tokens_total: draft_total,
         draft_tokens_accepted: draft_accepted,
-        acceptance_rate,
+        acceptance_rate: if draft_total > 0 {
+            draft_accepted as f64 / draft_total as f64
+        } else {
+            0.0
+        },
         target_forward_passes: target_passes,
     })
 }
 
-/// Streaming speculative generator
-pub struct SpeculativeStreamingGenerator<'a> {
-    // Target model
-    target_gguf: &'a GgufFile,
-    target_streamer: &'a SsdStreamer,
-    target_cache: &'a mut LayerCache,
-    target_kv: KvCache,
-    target_prefetcher: Prefetcher,
-    // Draft model
-    draft_gguf: &'a GgufFile,
-    draft_streamer: &'a SsdStreamer,
-    draft_cache: &'a mut LayerCache,
-    draft_kv: KvCache,
-    draft_prefetcher: Prefetcher,
-    // State
-    tokenizer: SimpleTokenizer,
-    rng: XorShift64,
-    temperature: f32,
-    vocab_size: usize,
-    draft_ahead: usize,
-    adaptive: bool,
-    drafter: AdaptiveDrafter,
-    position: usize,
-    prompt_len: usize,
-    remaining: usize,
-    done: bool,
-    // Buffer for tokens accepted in a single speculation round
-    pending_tokens: Vec<u32>,
-    pending_idx: usize,
-    last_token: u32,
-    all_generated: Vec<u32>,
-    // Stats
-    pub draft_total: usize,
-    pub draft_accepted: usize,
-    pub target_passes: usize,
-}
-
-impl<'a> SpeculativeStreamingGenerator<'a> {
-    /// Get the next token string, or None if done
-    pub fn next_token(&mut self) -> Result<Option<String>> {
-        if self.done {
-            return Ok(None);
+fn argmax(v: &[f32]) -> u32 {
+    let mut best = 0;
+    for (i, x) in v.iter().enumerate() {
+        if *x > v[best] {
+            best = i;
         }
-
-        // Return buffered tokens first
-        if self.pending_idx < self.pending_tokens.len() {
-            let token_id = self.pending_tokens[self.pending_idx];
-            self.pending_idx += 1;
-            return Ok(Some(self.tokenizer.decode_token(token_id)));
-        }
-
-        if self.remaining == 0 {
-            self.done = true;
-            return Ok(None);
-        }
-
-        // Run one speculation round
-        self.pending_tokens.clear();
-        self.pending_idx = 0;
-
-        self.speculate_round()?;
-
-        if self.pending_tokens.is_empty() {
-            self.done = true;
-            return Ok(None);
-        }
-
-        let token_id = self.pending_tokens[0];
-        self.pending_idx = 1;
-        self.remaining = self.remaining.saturating_sub(self.pending_tokens.len());
-        Ok(Some(self.tokenizer.decode_token(token_id)))
     }
-
-    fn speculate_round(&mut self) -> Result<()> {
-        if self.target_kv.is_full() || self.draft_kv.is_full() {
-            return Ok(());
-        }
-
-        let draft_kv_start = self.draft_kv.seq_len();
-
-        // Draft K tokens (adaptive or fixed)
-        let current_k = if self.adaptive {
-            self.drafter.k()
-        } else {
-            self.draft_ahead
-        };
-        let mut draft_tokens = Vec::with_capacity(current_k);
-        let mut draft_logits_list = Vec::with_capacity(current_k);
-        let mut current_token = self.last_token;
-
-        for k in 0..current_k {
-            if self.draft_kv.is_full() {
-                break;
-            }
-            let (logits, _) = forward_single(
-                self.draft_gguf,
-                self.draft_streamer,
-                self.draft_cache,
-                &mut self.draft_kv,
-                current_token,
-                self.position + k,
-                &self.draft_prefetcher,
-            )?;
-            let probs = logits_to_probs(&logits[..self.vocab_size], self.temperature);
-            let token_id = sample_from_probs(&probs, &mut self.rng);
-            if token_id == self.tokenizer.eos_id || token_id == 0 {
-                break;
-            }
-            draft_tokens.push(token_id);
-            draft_logits_list.push(logits);
-            current_token = token_id;
-        }
-
-        self.draft_total += draft_tokens.len();
-
-        if draft_tokens.is_empty() {
-            // No draft tokens — do single target pass
-            let (target_logits, _) = forward_single(
-                self.target_gguf,
-                self.target_streamer,
-                self.target_cache,
-                &mut self.target_kv,
-                self.last_token,
-                self.position,
-                &self.target_prefetcher,
-            )?;
-            self.target_passes += 1;
-            let _ = forward_single(
-                self.draft_gguf,
-                self.draft_streamer,
-                self.draft_cache,
-                &mut self.draft_kv,
-                self.last_token,
-                self.position,
-                &self.draft_prefetcher,
-            );
-            let probs = logits_to_probs(&target_logits[..self.vocab_size], self.temperature);
-            let token_id = sample_from_probs(&probs, &mut self.rng);
-            if token_id != self.tokenizer.eos_id && token_id != 0 {
-                self.pending_tokens.push(token_id);
-                self.last_token = token_id;
-                self.all_generated.push(token_id);
-                self.position += 1;
-            }
-            return Ok(());
-        }
-
-        // Verify with target model
-        let mut target_logits_list = Vec::with_capacity(draft_tokens.len() + 1);
-        let (logits_0, _) = forward_single(
-            self.target_gguf,
-            self.target_streamer,
-            self.target_cache,
-            &mut self.target_kv,
-            self.last_token,
-            self.position,
-            &self.target_prefetcher,
-        )?;
-        target_logits_list.push(logits_0);
-        self.target_passes += 1;
-
-        for (k, &draft_tok) in draft_tokens.iter().enumerate() {
-            let (logits, _) = forward_single(
-                self.target_gguf,
-                self.target_streamer,
-                self.target_cache,
-                &mut self.target_kv,
-                draft_tok,
-                self.position + 1 + k,
-                &self.target_prefetcher,
-            )?;
-            target_logits_list.push(logits);
-            self.target_passes += 1;
-        }
-
-        // Accept/reject
-        let mut n_accepted = 0usize;
-        for k in 0..draft_tokens.len() {
-            let draft_probs =
-                logits_to_probs(&draft_logits_list[k][..self.vocab_size], self.temperature);
-            let target_probs =
-                logits_to_probs(&target_logits_list[k][..self.vocab_size], self.temperature);
-            let token = draft_tokens[k] as usize;
-            let p_d = if token < draft_probs.len() {
-                draft_probs[token]
-            } else {
-                0.0
-            };
-            let p_t = if token < target_probs.len() {
-                target_probs[token]
-            } else {
-                0.0
-            };
-            let accept_prob = if p_d > 0.0 { (p_t / p_d).min(1.0) } else { 0.0 };
-
-            if self.rng.next_f32() < accept_prob {
-                self.pending_tokens.push(draft_tokens[k]);
-                n_accepted += 1;
-            } else {
-                // Reject and resample
-                let mut adjusted: Vec<f32> = target_probs
-                    .iter()
-                    .zip(draft_probs.iter())
-                    .map(|(&pt, &pd)| (pt - pd).max(0.0))
-                    .collect();
-                let s: f32 = adjusted.iter().sum();
-                if s > 0.0 {
-                    for p in adjusted.iter_mut() {
-                        *p /= s;
-                    }
-                } else {
-                    adjusted = target_probs;
-                }
-                let resampled = sample_from_probs(&adjusted, &mut self.rng);
-                if resampled != self.tokenizer.eos_id && resampled != 0 {
-                    self.pending_tokens.push(resampled);
-                }
-                break;
-            }
-        }
-
-        // Bonus token if all accepted
-        if n_accepted == draft_tokens.len() {
-            let last_probs = logits_to_probs(
-                &target_logits_list[draft_tokens.len()][..self.vocab_size],
-                self.temperature,
-            );
-            let bonus = sample_from_probs(&last_probs, &mut self.rng);
-            if bonus != self.tokenizer.eos_id && bonus != 0 {
-                self.pending_tokens.push(bonus);
-            }
-        }
-
-        self.draft_accepted += n_accepted.min(draft_tokens.len());
-
-        // Update adaptive drafter
-        if self.adaptive {
-            self.drafter
-                .update(draft_tokens.len(), n_accepted.min(draft_tokens.len()));
-        }
-
-        // Update state
-        for &tok in &self.pending_tokens {
-            self.all_generated.push(tok);
-        }
-        if let Some(&last) = self.pending_tokens.last() {
-            self.last_token = last;
-        }
-
-        // Rollback and re-sync KV caches
-        let new_total = self.prompt_len + self.all_generated.len();
-        self.target_kv.rollback(new_total);
-        self.draft_kv.rollback(draft_kv_start);
-
-        // Re-sync draft
-        let replay_from = self.draft_kv.seq_len();
-        for i in replay_from..new_total {
-            let tok = if i < self.prompt_len {
-                // This shouldn't happen since draft_kv_start >= prompt_len
-                0
-            } else {
-                self.all_generated[i - self.prompt_len]
-            };
-            let _ = forward_single(
-                self.draft_gguf,
-                self.draft_streamer,
-                self.draft_cache,
-                &mut self.draft_kv,
-                tok,
-                i,
-                &self.draft_prefetcher,
-            );
-        }
-
-        self.position = new_total;
-        Ok(())
-    }
-}
-
-/// Create a speculative streaming generator
-pub fn generate_speculative_streaming<'a>(
-    target_gguf: &'a GgufFile,
-    target_streamer: &'a SsdStreamer,
-    target_cache: &'a mut LayerCache,
-    draft_gguf: &'a GgufFile,
-    draft_streamer: &'a SsdStreamer,
-    draft_cache: &'a mut LayerCache,
-    prompt: &str,
-    config: &SpeculativeConfig,
-) -> Result<SpeculativeStreamingGenerator<'a>> {
-    let t_n_embd = target_gguf.n_embd() as usize;
-    let t_n_layers = target_gguf.n_layers();
-    let t_n_head = target_gguf.n_head() as usize;
-    let t_n_head_kv = target_gguf.n_head_kv() as usize;
-    let t_head_dim = t_n_embd / t_n_head;
-    let t_n_ctx = target_gguf.n_ctx() as usize;
-
-    let d_n_embd = draft_gguf.n_embd() as usize;
-    let d_n_layers = draft_gguf.n_layers();
-    let d_n_head = draft_gguf.n_head() as usize;
-    let d_n_head_kv = draft_gguf.n_head_kv() as usize;
-    let d_head_dim = d_n_embd / d_n_head;
-    let d_n_ctx = draft_gguf.n_ctx() as usize;
-
-    let vocab_size = (target_gguf.vocab_size() as usize).min(draft_gguf.vocab_size() as usize);
-
-    let target_prefetcher = Prefetcher::new(PrefetchStrategy::LookAhead(2));
-    let draft_prefetcher = Prefetcher::new(PrefetchStrategy::LookAhead(2));
-
-    let mut target_kv = KvCache::new(t_n_layers as usize, t_n_head_kv, t_head_dim, t_n_ctx);
-    let mut draft_kv = KvCache::new(d_n_layers as usize, d_n_head_kv, d_head_dim, d_n_ctx);
-
-    let tokenizer = SimpleTokenizer::from_gguf(target_gguf);
-    let tokens = tokenizer.encode(prompt);
-    let prompt_len = tokens.len();
-
-    // Prefill both
-    for (pos, &token_id) in tokens.iter().enumerate() {
-        forward_single(
-            target_gguf,
-            target_streamer,
-            target_cache,
-            &mut target_kv,
-            token_id,
-            pos,
-            &target_prefetcher,
-        )?;
-        forward_single(
-            draft_gguf,
-            draft_streamer,
-            draft_cache,
-            &mut draft_kv,
-            token_id,
-            pos,
-            &draft_prefetcher,
-        )?;
-    }
-
-    let last_token = *tokens.last().unwrap_or(&0);
-
-    Ok(SpeculativeStreamingGenerator {
-        target_gguf,
-        target_streamer,
-        target_cache,
-        target_kv,
-        target_prefetcher,
-        draft_gguf,
-        draft_streamer,
-        draft_cache,
-        draft_kv,
-        draft_prefetcher,
-        tokenizer,
-        rng: XorShift64::new(),
-        temperature: config.temperature,
-        vocab_size,
-        draft_ahead: config.draft_ahead,
-        adaptive: config.adaptive,
-        drafter: AdaptiveDrafter::new(config.draft_ahead, 1, config.draft_ahead * 3),
-        position: prompt_len,
-        prompt_len,
-        remaining: config.max_tokens,
-        done: false,
-        pending_tokens: Vec::new(),
-        pending_idx: 0,
-        last_token,
-        all_generated: Vec::new(),
-        draft_total: 0,
-        draft_accepted: 0,
-        target_passes: 0,
-    })
+    best as u32
 }
 
 #[cfg(test)]
@@ -1127,24 +487,5 @@ mod tests {
             drafter2.update(5, 5); // 100% acceptance
         }
         assert!(drafter2.k() <= 4, "K should not exceed max_k");
-    }
-
-    #[test]
-    fn test_kv_cache_rollback() {
-        let mut cache = KvCache::new(2, 4, 64, 2048);
-        // Add 5 positions
-        for _ in 0..5 {
-            let k = vec![1.0f32; 4 * 64];
-            let v = vec![2.0f32; 4 * 64];
-            cache.layer_mut(0).append(k.clone(), v.clone());
-            cache.layer_mut(1).append(k, v);
-        }
-        assert_eq!(cache.seq_len(), 5);
-
-        // Rollback to 3
-        cache.rollback(3);
-        assert_eq!(cache.seq_len(), 3);
-        assert_eq!(cache.layer(0).seq_len(), 3);
-        assert_eq!(cache.layer(1).seq_len(), 3);
     }
 }

@@ -1,6 +1,55 @@
 # Changelog
 
-## Unreleased
+## v2.0.0 — Inference engine rewritten and verified against llama.cpp (2026-12-13)
+
+### Changed
+
+- **New engine** (`src/inference/engine.rs`): computes directly on the
+  memory-mapped quantized weights, evaluates prompts layer by layer for all
+  tokens at once, pins the layers that fit the memory budget and streams the
+  rest. Supports `llama`, `qwen2` and `qwen3` architectures, including
+  attention biases, per-head Q/K norms, both RoPE layouts and the Llama 3.1+
+  `rope_freqs` factors.
+- **Reference tests** (`tests/reference.rs`): tokenization, log-probabilities
+  and greedy output are compared with llama.cpp on a checked-in model, and on
+  any local model directory via `SSD_LLM_TEST_MODELS`. Verified on six model
+  families and all supported quantization formats (worst error 0.0009).
+- **Quantization** (`src/model/quant.rs`): correct decoders for Q4_0, Q4_1,
+  Q5_0, Q5_1, Q8_0, Q8_1, Q2_K–Q6_K, IQ4_NL and IQ4_XS, each checked against
+  fixtures from the reference implementation. Unsupported formats are an
+  error instead of silently decoding to zeros.
+- **Tokenizer** rewritten: SentencePiece and byte-level BPE with the GPT-2,
+  Llama 3, Qwen and SmolLM pre-tokenizers, special-token parsing and streaming
+  UTF-8 decoding. Token ids match llama.cpp.
+- **Chat templates**: the model's own Jinja template is rendered (minijinja);
+  the built-in formats remain as a fallback.
+- **API server** rewritten: real JSON parsing and escaping, full conversation
+  history, stop sequences, correct `finish_reason`/`done_reason`,
+  `num_predict: -1`, usage statistics, request size limits, one thread per
+  connection so `/health` answers during generation, KV-cache reuse across
+  turns. New endpoints: `/v1/completions`, `/api/embeddings`,
+  `/v1/models/{id}`.
+- **Speculative decoding** verifies all drafted tokens in one pass over the
+  target model; greedy output is identical to the target alone.
+- **`ssd-llm bench`** now times real prompt processing and decoding instead of
+  printing estimates.
+- **GGUF parser** hardened against malformed files (bounds, counts, alignment,
+  unknown tensor types, split files).
+- Logs go to stderr; `run` streams tokens to stdout as they are produced. New
+  `run` flags: `--chat`, `--system`, `--seed`, `--stop`, `--repetition-penalty`.
+
+### Removed
+
+- Command-line flags that only printed a banner and had no effect on
+  inference: `--prompt-cache`, `--tensor-parallel`, `--sliding-window`,
+  `--sink-tokens`, `--mmap-kv`, `--flash-attention`, `--kv-quantize`, `--lora`,
+  `--lora-scale`, `--max-batch`, `--paged-kv*`, `--swap-quantize`,
+  `--adaptive-memory`, `--adaptive-pin`, and `serve --draft-model`.
+- `src/inference/batch_scheduler.rs` (never wired to the server).
+- The GPU is not used by the new engine yet. The Metal kernels remain in the
+  tree but nothing calls them during inference.
+
+### Also in this release
 
 ### Added
 

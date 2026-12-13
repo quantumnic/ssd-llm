@@ -10,13 +10,7 @@
 //! - Per-chunk and aggregate statistics
 //! - JSON output for CI/CD integration
 
-use crate::inference::kv_cache::KvCache;
-use crate::inference::tokenizer::SimpleTokenizer;
-use crate::inference::transformer::rms_norm;
-use crate::model::cache::LayerCache;
-use crate::model::gguf::GgufFile;
-use crate::ssd::prefetch::{PrefetchStrategy, Prefetcher};
-use crate::ssd::streamer::SsdStreamer;
+use crate::inference::engine::{Engine, Output};
 use anyhow::{bail, Result};
 use std::time::Instant;
 use tracing::info;
@@ -100,23 +94,12 @@ fn log_softmax(logits: &[f32]) -> Vec<f32> {
 /// for token[i] given tokens[0..i], and measure the negative log-likelihood.
 /// Perplexity = exp(average NLL).
 pub fn evaluate_perplexity(
-    gguf: &GgufFile,
-    streamer: &SsdStreamer,
-    layer_cache: &mut LayerCache,
+    engine: &Engine,
     text: &str,
     config: &PerplexityConfig,
 ) -> Result<PerplexityResult> {
-    let n_embd = gguf.n_embd() as usize;
-    let n_layers = gguf.n_layers();
-    let n_head = gguf.n_head() as usize;
-    let n_head_kv = gguf.n_head_kv() as usize;
-    let head_dim = n_embd / n_head;
-    let model_ctx = gguf.n_ctx() as usize;
-    let vocab_size = gguf.vocab_size() as usize;
-
-    if n_embd == 0 || n_layers == 0 {
-        bail!("Invalid model: n_embd={}, n_layers={}", n_embd, n_layers);
-    }
+    let model_ctx = engine.params().n_ctx;
+    let vocab_size = engine.params().n_vocab;
 
     let ctx_size = if config.context_size > 0 {
         config.context_size.min(model_ctx)
@@ -130,8 +113,7 @@ pub fn evaluate_perplexity(
         ctx_size / 2
     };
 
-    let tokenizer = SimpleTokenizer::from_gguf(gguf);
-    let tokens = tokenizer.encode(text);
+    let tokens = engine.tokenizer().encode(text);
     let total_tokens = tokens.len();
 
     if total_tokens < 2 {
@@ -146,7 +128,6 @@ pub fn evaluate_perplexity(
         total_tokens, ctx_size, stride, vocab_size
     );
 
-    let prefetcher = Prefetcher::new(PrefetchStrategy::LookAhead(2));
     let start = Instant::now();
 
     let mut total_nll: f64 = 0.0;
@@ -177,42 +158,17 @@ pub fn evaluate_perplexity(
             ctx_size - stride
         };
 
-        // Fresh KV cache for each chunk
-        let mut kv_cache = KvCache::new(n_layers as usize, n_head_kv, head_dim, ctx_size);
-
-        // Load embeddings for the chunk
-        let embeddings_data = streamer
-            .load_named_tensor_f32(gguf, "token_embd.weight")
-            .ok();
-
-        let mut token_embeddings: Vec<Vec<f32>> = Vec::with_capacity(chunk_len);
-        for &token_id in chunk_tokens {
-            let mut emb = vec![0.0f32; n_embd];
-            if let Some(ref emb_data) = embeddings_data {
-                let s = token_id as usize * n_embd;
-                let e = s + n_embd;
-                if e <= emb_data.len() {
-                    emb = emb_data[s..e].to_vec();
-                }
-            }
-            token_embeddings.push(emb);
+        // One batched pass gives the logits at every position of the chunk.
+        let mut session = engine.new_session();
+        let logits = engine.eval(&mut session, chunk_tokens, Output::AllLogits)?;
+        let score_start = score_start.min(chunk_len - 1).max(1);
+        let mut chunk_nll = 0.0f64;
+        for pos in score_start..chunk_len {
+            // Logits at pos-1 predict the token at pos.
+            let row = &logits[(pos - 1) * vocab_size..pos * vocab_size];
+            let lp = log_softmax(row);
+            chunk_nll -= lp[chunk_tokens[pos] as usize] as f64;
         }
-
-        // Batch prefill: get hidden states for ALL positions in the chunk.
-        // We need to modify batch_prefill to return all hidden states, not just the last one.
-        // Instead, we process token-by-token through layers to collect all logits.
-        let chunk_nll = evaluate_chunk_nll(
-            gguf,
-            streamer,
-            layer_cache,
-            &mut kv_cache,
-            &token_embeddings,
-            chunk_tokens,
-            score_start,
-            vocab_size,
-            n_embd,
-            &prefetcher,
-        )?;
 
         let scored_count = chunk_len - score_start;
         let chunk_avg_nll = chunk_nll / scored_count as f64;
@@ -251,155 +207,6 @@ pub fn evaluate_perplexity(
         elapsed_secs: elapsed.as_secs_f64(),
         tokens_per_sec: tokens_evaluated as f64 / elapsed.as_secs_f64(),
     })
-}
-
-/// Evaluate negative log-likelihood for a chunk of tokens.
-///
-/// Uses batch prefill to process all tokens through the transformer, then computes
-/// logits at each position and measures the NLL of the actual next token.
-///
-/// Returns the sum of NLL for positions [score_start..chunk_len).
-fn evaluate_chunk_nll(
-    gguf: &GgufFile,
-    streamer: &SsdStreamer,
-    layer_cache: &mut LayerCache,
-    kv_cache: &mut KvCache,
-    token_embeddings: &[Vec<f32>],
-    chunk_tokens: &[u32],
-    score_start: usize,
-    vocab_size: usize,
-    n_embd: usize,
-    prefetcher: &Prefetcher,
-) -> Result<f64> {
-    use crate::inference::attention::multi_head_attention_cached;
-    use crate::inference::transformer::{detect_moe_config, find_tensor_in_layer, run_ffn_or_moe};
-
-    let n_layers = gguf.n_layers();
-    let n_head = gguf.n_head() as usize;
-    let n_head_kv = gguf.n_head_kv() as usize;
-    let head_dim = n_embd / n_head;
-    let chunk_len = token_embeddings.len();
-    let moe_config = detect_moe_config(gguf);
-
-    // Process all tokens through all layers, keeping all hidden states
-    let mut hidden_states: Vec<Vec<f32>> = token_embeddings.to_vec();
-
-    for layer_idx in 0..n_layers {
-        prefetcher.on_layer_start(layer_idx, n_layers, streamer, gguf, layer_cache);
-
-        if layer_cache.get(layer_idx).is_none() {
-            let layer = streamer.load_layer(gguf, layer_idx)?;
-            layer_cache.insert(layer_idx, layer);
-        }
-
-        let cached = layer_cache.get(layer_idx).unwrap();
-
-        for (t, hidden_state) in hidden_states.iter_mut().enumerate().take(chunk_len) {
-            // 1. RMS Norm (pre-attention)
-            let mut attn_input = hidden_state.clone();
-            if let Some(norm_w) = find_tensor_in_layer(cached, "attn_norm.weight", layer_idx) {
-                rms_norm(&mut attn_input, norm_w);
-            }
-
-            // 2. Self-Attention with KV cache
-            if let (Some(wq), Some(wk), Some(wv), Some(wo)) = (
-                find_tensor_in_layer(cached, "attn_q.weight", layer_idx),
-                find_tensor_in_layer(cached, "attn_k.weight", layer_idx),
-                find_tensor_in_layer(cached, "attn_v.weight", layer_idx),
-                find_tensor_in_layer(cached, "attn_output.weight", layer_idx),
-            ) {
-                let kv_layer = kv_cache.layer_mut(layer_idx as usize);
-                let attn_output = multi_head_attention_cached(
-                    &attn_input,
-                    wq,
-                    wk,
-                    wv,
-                    wo,
-                    n_head,
-                    n_head_kv,
-                    head_dim,
-                    t,
-                    kv_layer,
-                );
-                for (i, hs) in hidden_state.iter_mut().enumerate() {
-                    *hs += attn_output.get(i).copied().unwrap_or(0.0);
-                }
-            }
-
-            // 3. RMS Norm (pre-FFN)
-            let mut ffn_input = hidden_state.clone();
-            if let Some(norm_w) = find_tensor_in_layer(cached, "ffn_norm.weight", layer_idx) {
-                rms_norm(&mut ffn_input, norm_w);
-            }
-
-            // 4. Feed-Forward Network
-            if let Some(ffn_output) =
-                run_ffn_or_moe(&ffn_input, cached, layer_idx, moe_config.as_ref(), n_embd)
-            {
-                for (h, f) in hidden_state.iter_mut().zip(ffn_output.iter()) {
-                    *h += f;
-                }
-            }
-        }
-
-        prefetcher.on_layer_done(layer_idx, streamer, gguf);
-    }
-
-    // Now compute logits for each position and measure NLL
-    let output_norm = streamer
-        .load_named_tensor_f32(gguf, "output_norm.weight")
-        .ok();
-    let output_weight = streamer.load_named_tensor_f32(gguf, "output.weight").ok();
-    let embd_weight = if output_weight.is_none() {
-        streamer
-            .load_named_tensor_f32(gguf, "token_embd.weight")
-            .ok()
-    } else {
-        None
-    };
-
-    let mut total_nll: f64 = 0.0;
-
-    // For each position i in [score_start-1 .. chunk_len-2], compute logits and check
-    // the probability of token[i+1].
-    // Position i predicts token at position i+1.
-    for (i, hs) in hidden_states
-        .iter()
-        .enumerate()
-        .take(chunk_len.saturating_sub(1))
-        .skip(score_start.saturating_sub(1))
-    {
-        let target_pos = i + 1;
-        if target_pos < score_start {
-            continue;
-        }
-
-        let mut final_hidden = hs.clone();
-        if let Some(ref norm_w) = output_norm {
-            rms_norm(&mut final_hidden, norm_w);
-        }
-
-        let logits = if let Some(ref w) = output_weight {
-            crate::metal::compute::matvec_f32_simd(w, &final_hidden, vocab_size, n_embd)
-        } else if let Some(ref w) = embd_weight {
-            crate::metal::compute::matvec_f32_simd(w, &final_hidden, vocab_size, n_embd)
-        } else {
-            vec![0.0f32; vocab_size]
-        };
-
-        let log_probs = log_softmax(&logits);
-        let target_token = chunk_tokens[target_pos] as usize;
-        let token_nll = if target_token < log_probs.len() {
-            -(log_probs[target_token] as f64)
-        } else {
-            // Unknown token, assign max penalty
-            30.0
-        };
-
-        total_nll += token_nll;
-    }
-
-    Ok(total_nll)
 }
 
 #[cfg(test)]

@@ -1,9 +1,8 @@
 pub mod attention;
 pub mod awq;
 pub mod chat;
-
-pub mod batch_scheduler;
 pub mod chat_template;
+pub mod engine;
 pub mod feed_forward;
 pub mod flash_attention;
 pub mod gqa;
