@@ -11,6 +11,11 @@
 #![allow(clippy::new_without_default)]
 #![allow(clippy::len_without_is_empty)]
 #![allow(clippy::should_implement_trait)]
+// The block decoders read fixed-size quantization blocks with `chunks_exact`;
+// that reads closer to the reference implementation than `as_chunks`.
+// (`unknown_lints` keeps toolchains that predate the lint building.)
+#![allow(unknown_lints)]
+#![allow(clippy::chunks_exact_to_as_chunks)]
 
 pub mod api;
 pub mod benchmark;

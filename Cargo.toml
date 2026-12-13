@@ -21,7 +21,6 @@ memmap2 = "0.9"
 clap = { version = "4", features = ["derive"] }
 byteorder = "1.5"
 anyhow = "1"
-tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = "0.3"
 half = "2"
