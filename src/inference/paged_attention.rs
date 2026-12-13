@@ -11,7 +11,7 @@
 //! - Better memory utilization for concurrent requests with varying lengths
 //!
 //! Architecture:
-//! ```
+//! ```text
 //! Sequence → BlockTable → [Page0, Page1, Page2, ...]
 //!                              ↓       ↓       ↓
 //!                          PhysicalBlock (fixed-size KV storage)

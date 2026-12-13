@@ -5,7 +5,7 @@
 //! PagedAttention's block-based memory management and ssd-llm's SSD offloading thesis.
 //!
 //! Architecture:
-//! ```
+//! ```text
 //! PagedKvCache ←→ BlockSwapper ←→ SSD (swap file)
 //!                     ↑
 //!              SwapScheduler (LRU eviction + prefetch)

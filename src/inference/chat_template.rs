@@ -85,6 +85,167 @@ impl ChatTemplateFormat {
     }
 }
 
+/// A prompt ready for tokenization, plus the text markers that end a turn.
+#[derive(Debug, Clone)]
+pub struct RenderedChat {
+    pub prompt: String,
+    /// Stop sequences for the fallback templates. Empty when the model's own
+    /// template was used: its end-of-turn tokens stop generation by id.
+    pub stop_sequences: Vec<String>,
+    /// Whether the model's own Jinja template produced the prompt
+    pub used_model_template: bool,
+}
+
+/// Render the Jinja chat template stored in GGUF metadata
+/// (`tokenizer.chat_template`), the same way Hugging Face `transformers` and
+/// llama.cpp do.
+pub fn render_jinja_template(
+    template: &str,
+    messages: &[ChatMessage],
+    add_generation_prompt: bool,
+    bos_token: &str,
+    eos_token: &str,
+) -> anyhow::Result<String> {
+    use minijinja::{context, Environment, Error, ErrorKind};
+
+    let mut env = Environment::new();
+    // Same whitespace settings as transformers' chat template environment.
+    env.set_trim_blocks(true);
+    env.set_lstrip_blocks(true);
+    env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
+    env.add_function("raise_exception", |msg: String| -> Result<String, Error> {
+        Err(Error::new(ErrorKind::InvalidOperation, msg))
+    });
+    env.add_function("strftime_now", |format: String| -> String {
+        strftime_now(&format)
+    });
+
+    let msgs: Vec<serde_json::Value> = messages
+        .iter()
+        .map(|m| serde_json::json!({ "role": m.role.as_str(), "content": m.content }))
+        .collect();
+    let rendered = env
+        .render_str(
+            template,
+            context! {
+                messages => msgs,
+                add_generation_prompt => add_generation_prompt,
+                bos_token => bos_token,
+                eos_token => eos_token,
+            },
+        )
+        .map_err(|e| anyhow::anyhow!("chat template failed: {:#}", e))?;
+    Ok(rendered)
+}
+
+/// Minimal `strftime` for templates that print today's date. Supports the
+/// directives chat templates use (`%d %b %Y`, `%Y-%m-%d`, `%B`, `%H:%M`...).
+fn strftime_now(format: &str) -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0) as i64;
+    let days = secs.div_euclid(86_400);
+    let tod = secs.rem_euclid(86_400);
+    // Civil-from-days (Howard Hinnant's algorithm), UTC.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    const MONTHS: [&str; 12] = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    let month = MONTHS[(m - 1) as usize];
+    let mut out = String::new();
+    let mut chars = format.chars();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('Y') => out.push_str(&y.to_string()),
+            Some('m') => out.push_str(&format!("{:02}", m)),
+            Some('d') => out.push_str(&format!("{:02}", d)),
+            Some('B') => out.push_str(month),
+            Some('b') => out.push_str(&month[..3]),
+            Some('H') => out.push_str(&format!("{:02}", tod / 3600)),
+            Some('M') => out.push_str(&format!("{:02}", tod % 3600 / 60)),
+            Some('S') => out.push_str(&format!("{:02}", tod % 60)),
+            Some('%') => out.push('%'),
+            Some(other) => {
+                out.push('%');
+                out.push(other);
+            }
+            None => out.push('%'),
+        }
+    }
+    out
+}
+
+/// Build the prompt for a conversation.
+///
+/// Uses the model's own `tokenizer.chat_template` when present. If the model
+/// has none, or rendering fails, falls back to one of the built-in formats
+/// (picked from the template text, then from `model_name`).
+pub fn apply_chat_template(
+    engine: &crate::inference::engine::Engine,
+    messages: &[ChatMessage],
+    model_name: &str,
+) -> RenderedChat {
+    let gguf = engine.gguf();
+    let tok = engine.tokenizer();
+    let template = gguf.get_str("tokenizer.chat_template");
+
+    if let Some(template) = template {
+        let bos = tok.token_text(tok.bos_id).unwrap_or("");
+        let eos = tok.token_text(tok.eos_id).unwrap_or("");
+        match render_jinja_template(template, messages, true, bos, eos) {
+            Ok(mut prompt) => {
+                // The tokenizer adds BOS itself; do not let the template add
+                // a second one.
+                if tok.add_bos && !bos.is_empty() && prompt.starts_with(bos) {
+                    prompt.drain(..bos.len());
+                }
+                return RenderedChat {
+                    prompt,
+                    stop_sequences: Vec::new(),
+                    used_model_template: true,
+                };
+            }
+            Err(e) => {
+                tracing::warn!("{:#}; falling back to a built-in chat format", e);
+            }
+        }
+    }
+
+    let format = match template {
+        Some(t) => ChatTemplateFormat::from_gguf_template(t),
+        None => ChatTemplateFormat::from_model_name(model_name),
+    };
+    RenderedChat {
+        prompt: format_chat(messages, format),
+        stop_sequences: format.stop_sequences(),
+        used_model_template: false,
+    }
+}
+
 /// Format chat messages using the specified template
 pub fn format_chat(messages: &[ChatMessage], format: ChatTemplateFormat) -> String {
     match format {
@@ -395,5 +556,49 @@ mod tests {
         assert!(result.contains("[INST] Hi [/INST]"));
         assert!(result.contains(" Hello!</s>"));
         assert!(result.contains("[INST] Bye [/INST]"));
+    }
+
+    fn msgs() -> Vec<ChatMessage> {
+        vec![
+            ChatMessage {
+                role: Role::System,
+                content: "Be brief.".to_string(),
+            },
+            ChatMessage {
+                role: Role::User,
+                content: "  Hi  ".to_string(),
+            },
+        ]
+    }
+
+    #[test]
+    fn jinja_chatml_template_renders() {
+        let t = "{% for message in messages %}{{'<|im_start|>' + message['role'] + '\n' + message['content'] + '<|im_end|>' + '\n'}}{% endfor %}{% if add_generation_prompt %}{{ '<|im_start|>assistant\n' }}{% endif %}";
+        let out = render_jinja_template(t, &msgs(), true, "<s>", "</s>").unwrap();
+        assert_eq!(
+            out,
+            "<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\n  Hi  <|im_end|>\n<|im_start|>assistant\n"
+        );
+    }
+
+    #[test]
+    fn jinja_python_methods_and_tokens_work() {
+        let t = "{{ bos_token }}{% for m in messages %}[{{ m.role.upper() }}] {{ m['content'].strip() }}{{ eos_token }}{% endfor %}";
+        let out = render_jinja_template(t, &msgs(), false, "<s>", "</s>").unwrap();
+        assert_eq!(out, "<s>[SYSTEM] Be brief.</s>[USER] Hi</s>");
+    }
+
+    #[test]
+    fn jinja_raise_exception_is_an_error() {
+        let t = "{{ raise_exception('roles must alternate') }}";
+        let err = render_jinja_template(t, &msgs(), true, "", "").unwrap_err();
+        assert!(format!("{:#}", err).contains("roles must alternate"));
+    }
+
+    #[test]
+    fn strftime_formats_a_date() {
+        let s = strftime_now("%Y-%m-%d");
+        assert_eq!(s.len(), 10);
+        assert!(s.starts_with("20"));
     }
 }

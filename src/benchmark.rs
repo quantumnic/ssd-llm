@@ -1,640 +1,233 @@
-//! Comprehensive Benchmark Suite for SSD-LLM
+//! Benchmark: measures real prompt-processing and decode speed.
 //!
-//! v0.9: Structured benchmarking with JSON output, multiple scenarios,
-//! and comparative metrics for production performance analysis.
-//!
-//! Scenarios:
-//! - Cold start: first layer load from SSD (no OS page cache)
-//! - Warm cache: repeated layer loads (LRU cache hits)
-//! - Sequential streaming: layer-by-layer with prefetch
-//! - Prefill throughput: batch prefill simulation
-//! - Decode throughput: per-token forward pass estimation
-//!
-//! Output: human-readable table + optional JSON for CI/CD integration
+//! Every number reported here is timed on this machine with the given model
+//! and memory budget — nothing is estimated or extrapolated.
 
-use crate::model::cache::LayerCache;
-use crate::model::gguf::GgufFile;
-use crate::ssd::streamer::SsdStreamer;
-use anyhow::Result;
+use crate::inference::engine::{Engine, Output};
+use anyhow::{bail, Result};
+use serde_json::json;
 use std::path::Path;
 use std::time::Instant;
 
-/// Structured benchmark results
+/// Tokens evaluated in the prompt-processing measurement (capped by context).
+const PREFILL_TOKENS: usize = 128;
+/// Tokens generated in the decode measurement (capped by context).
+const DECODE_TOKENS: usize = 32;
+
+const BENCH_TEXT: &str = "The quick brown fox jumps over the lazy dog. \
+Large language models predict the next token given all the tokens before it. ";
+
+/// Measured benchmark results
 #[derive(Debug, Clone)]
 pub struct BenchmarkResults {
-    pub model_info: ModelInfo,
-    pub scenarios: Vec<ScenarioResult>,
-    pub summary: BenchmarkSummary,
-}
-
-#[derive(Debug, Clone)]
-pub struct ModelInfo {
-    pub path: String,
-    pub tensors: usize,
-    pub layers: u32,
-    pub n_embd: u32,
-    pub n_head: u32,
-    pub n_head_kv: u32,
-    pub vocab_size: u32,
-    pub file_size_bytes: u64,
+    pub model_path: String,
     pub architecture: String,
-}
-
-#[derive(Debug, Clone)]
-pub struct ScenarioResult {
-    pub name: String,
-    pub description: String,
-    pub metrics: Vec<Metric>,
-}
-
-#[derive(Debug, Clone)]
-pub struct Metric {
-    pub name: String,
-    pub value: f64,
-    pub unit: String,
-}
-
-#[derive(Debug, Clone)]
-pub struct BenchmarkSummary {
-    pub total_duration_ms: f64,
-    pub est_prefill_tok_per_sec: f64,
-    pub est_decode_tok_per_sec: f64,
-    pub ssd_bandwidth_mb_per_sec: f64,
+    pub file_size_bytes: u64,
+    pub n_layers: usize,
+    pub n_embd: usize,
+    pub n_vocab: usize,
     pub memory_budget_bytes: usize,
-    pub cache_efficiency_pct: f64,
+    /// Layers whose weights are kept in RAM; the rest are read from SSD on
+    /// every pass.
+    pub resident_layers: usize,
+    /// Weight bytes read from SSD for each pass over the model.
+    pub streamed_bytes_per_pass: usize,
+    pub load_ms: f64,
+    pub prefill_tokens: usize,
+    pub prefill_ms: f64,
+    pub decode_tokens: usize,
+    pub decode_ms: f64,
 }
 
 impl BenchmarkResults {
+    pub fn prefill_tok_per_sec(&self) -> f64 {
+        rate(self.prefill_tokens, self.prefill_ms)
+    }
+
+    pub fn decode_tok_per_sec(&self) -> f64 {
+        rate(self.decode_tokens, self.decode_ms)
+    }
+
     pub fn to_json(&self) -> String {
-        let mut json = String::from("{\n");
+        let v = json!({
+            "model": {
+                "path": self.model_path,
+                "architecture": self.architecture,
+                "file_size_bytes": self.file_size_bytes,
+                "layers": self.n_layers,
+                "n_embd": self.n_embd,
+                "vocab_size": self.n_vocab,
+            },
+            "memory_budget_bytes": self.memory_budget_bytes,
+            "resident_layers": self.resident_layers,
+            "streamed_bytes_per_pass": self.streamed_bytes_per_pass,
+            "load_ms": self.load_ms,
+            "prefill": {
+                "tokens": self.prefill_tokens,
+                "ms": self.prefill_ms,
+                "tok_per_sec": self.prefill_tok_per_sec(),
+            },
+            "decode": {
+                "tokens": self.decode_tokens,
+                "ms": self.decode_ms,
+                "tok_per_sec": self.decode_tok_per_sec(),
+            },
+        });
+        serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string())
+    }
 
-        // Model info
-        json.push_str("  \"model\": {\n");
-        json.push_str(&format!(
-            "    \"path\": \"{}\",\n",
-            escape_json(&self.model_info.path)
+    pub fn to_markdown(&self) -> String {
+        let mut md = String::new();
+        md.push_str("# ssd-llm benchmark\n\n");
+        md.push_str("| Metric | Value |\n|---|---|\n");
+        md.push_str(&format!("| Model | {} |\n", self.model_path));
+        md.push_str(&format!("| Architecture | {} |\n", self.architecture));
+        md.push_str(&format!(
+            "| File size | {:.2} GB |\n",
+            self.file_size_bytes as f64 / GIB
         ));
-        json.push_str(&format!(
-            "    \"architecture\": \"{}\",\n",
-            self.model_info.architecture
+        md.push_str(&format!(
+            "| Memory budget | {:.2} GB |\n",
+            self.memory_budget_bytes as f64 / GIB
         ));
-        json.push_str(&format!("    \"tensors\": {},\n", self.model_info.tensors));
-        json.push_str(&format!("    \"layers\": {},\n", self.model_info.layers));
-        json.push_str(&format!("    \"n_embd\": {},\n", self.model_info.n_embd));
-        json.push_str(&format!("    \"n_head\": {},\n", self.model_info.n_head));
-        json.push_str(&format!(
-            "    \"n_head_kv\": {},\n",
-            self.model_info.n_head_kv
+        md.push_str(&format!(
+            "| Layers in RAM | {} of {} |\n",
+            self.resident_layers, self.n_layers
         ));
-        json.push_str(&format!(
-            "    \"vocab_size\": {},\n",
-            self.model_info.vocab_size
+        md.push_str(&format!(
+            "| Read from SSD per pass | {:.2} GB |\n",
+            self.streamed_bytes_per_pass as f64 / GIB
         ));
-        json.push_str(&format!(
-            "    \"file_size_bytes\": {}\n",
-            self.model_info.file_size_bytes
+        md.push_str(&format!("| Load time | {:.0} ms |\n", self.load_ms));
+        md.push_str(&format!(
+            "| Prompt processing | {:.2} tok/s ({} tokens) |\n",
+            self.prefill_tok_per_sec(),
+            self.prefill_tokens
         ));
-        json.push_str("  },\n");
-
-        // Scenarios
-        json.push_str("  \"scenarios\": [\n");
-        for (i, s) in self.scenarios.iter().enumerate() {
-            json.push_str("    {\n");
-            json.push_str(&format!("      \"name\": \"{}\",\n", escape_json(&s.name)));
-            json.push_str(&format!(
-                "      \"description\": \"{}\",\n",
-                escape_json(&s.description)
-            ));
-            json.push_str("      \"metrics\": {\n");
-            for (j, m) in s.metrics.iter().enumerate() {
-                let comma = if j + 1 < s.metrics.len() { "," } else { "" };
-                json.push_str(&format!(
-                    "        \"{}\": {{ \"value\": {:.4}, \"unit\": \"{}\" }}{}\n",
-                    escape_json(&m.name),
-                    m.value,
-                    escape_json(&m.unit),
-                    comma
-                ));
-            }
-            json.push_str("      }\n");
-            let comma = if i + 1 < self.scenarios.len() {
-                ","
-            } else {
-                ""
-            };
-            json.push_str(&format!("    }}{}\n", comma));
-        }
-        json.push_str("  ],\n");
-
-        // Summary
-        json.push_str("  \"summary\": {\n");
-        json.push_str(&format!(
-            "    \"total_duration_ms\": {:.2},\n",
-            self.summary.total_duration_ms
+        md.push_str(&format!(
+            "| Decode | {:.2} tok/s ({} tokens) |\n",
+            self.decode_tok_per_sec(),
+            self.decode_tokens
         ));
-        json.push_str(&format!(
-            "    \"est_prefill_tok_per_sec\": {:.1},\n",
-            self.summary.est_prefill_tok_per_sec
-        ));
-        json.push_str(&format!(
-            "    \"est_decode_tok_per_sec\": {:.1},\n",
-            self.summary.est_decode_tok_per_sec
-        ));
-        json.push_str(&format!(
-            "    \"ssd_bandwidth_mb_per_sec\": {:.0},\n",
-            self.summary.ssd_bandwidth_mb_per_sec
-        ));
-        json.push_str(&format!(
-            "    \"memory_budget_bytes\": {},\n",
-            self.summary.memory_budget_bytes
-        ));
-        json.push_str(&format!(
-            "    \"cache_efficiency_pct\": {:.1}\n",
-            self.summary.cache_efficiency_pct
-        ));
-        json.push_str("  }\n");
-
-        json.push_str("}\n");
-        json
+        md
     }
 }
 
-fn escape_json(s: &str) -> String {
-    s.replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('\n', "\\n")
-}
+const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 
-/// Run the full benchmark suite
-pub fn run_benchmark(model_path: &Path, budget: usize) -> Result<()> {
-    let results = run_benchmark_structured(model_path, budget)?;
-    print_results(&results);
-    Ok(())
-}
-
-/// Run benchmark with structured output (for JSON export)
-pub fn run_benchmark_structured(model_path: &Path, budget: usize) -> Result<BenchmarkResults> {
-    let total_start = Instant::now();
-
-    // Parse GGUF
-    let parse_start = Instant::now();
-    let gguf = GgufFile::open(model_path)?;
-    let parse_time = parse_start.elapsed();
-
-    let model_info = ModelInfo {
-        path: model_path.display().to_string(),
-        tensors: gguf.tensors.len(),
-        layers: gguf.n_layers(),
-        n_embd: gguf.n_embd(),
-        n_head: gguf.n_head(),
-        n_head_kv: gguf.n_head_kv(),
-        vocab_size: gguf.vocab_size(),
-        file_size_bytes: gguf.file_size,
-        architecture: gguf.architecture().to_string(),
-    };
-
-    let streamer = SsdStreamer::new(model_path, budget)?;
-    let n_layers = gguf.n_layers();
-    let mut scenarios = Vec::new();
-
-    // Scenario 1: GGUF Parse
-    scenarios.push(ScenarioResult {
-        name: "gguf_parse".to_string(),
-        description: "GGUF file parsing and metadata extraction".to_string(),
-        metrics: vec![
-            Metric {
-                name: "parse_time_ms".into(),
-                value: parse_time.as_secs_f64() * 1000.0,
-                unit: "ms".into(),
-            },
-            Metric {
-                name: "tensor_count".into(),
-                value: gguf.tensors.len() as f64,
-                unit: "count".into(),
-            },
-            Metric {
-                name: "metadata_count".into(),
-                value: gguf.metadata.len() as f64,
-                unit: "count".into(),
-            },
-        ],
-    });
-
-    let mut avg_bandwidth = 0.0f64;
-    let mut cache_efficiency = 0.0f64;
-
-    if n_layers > 0 {
-        // Scenario 2: Cold layer load
-        let start = Instant::now();
-        let layer = streamer.load_layer(&gguf, 0)?;
-        let cold_time = start.elapsed();
-        let layer_size_mb = layer.size_bytes as f64 / (1024.0 * 1024.0);
-        let cold_bandwidth = layer_size_mb / cold_time.as_secs_f64();
-
-        scenarios.push(ScenarioResult {
-            name: "cold_load".to_string(),
-            description: "First layer load from SSD (cold, no page cache benefit)".to_string(),
-            metrics: vec![
-                Metric {
-                    name: "layer_size_mb".into(),
-                    value: layer_size_mb,
-                    unit: "MB".into(),
-                },
-                Metric {
-                    name: "load_time_ms".into(),
-                    value: cold_time.as_secs_f64() * 1000.0,
-                    unit: "ms".into(),
-                },
-                Metric {
-                    name: "bandwidth_mb_s".into(),
-                    value: cold_bandwidth,
-                    unit: "MB/s".into(),
-                },
-            ],
-        });
-
-        // Scenario 3: Sequential streaming with prefetch
-        let mut cache = LayerCache::new(budget);
-        let layers_to_bench = (n_layers as usize).min(10);
-        let start = Instant::now();
-        let mut total_bytes = 0u64;
-
-        for i in 0..layers_to_bench {
-            if i + 1 < n_layers as usize {
-                streamer.prefetch_layer(&gguf, (i + 1) as u32);
-            }
-            let layer = streamer.load_layer(&gguf, i as u32)?;
-            total_bytes += layer.size_bytes as u64;
-            cache.insert(i as u32, layer);
-        }
-
-        let seq_time = start.elapsed();
-        let total_mb = total_bytes as f64 / (1024.0 * 1024.0);
-        avg_bandwidth = total_mb / seq_time.as_secs_f64();
-        let avg_per_layer = seq_time.as_secs_f64() * 1000.0 / layers_to_bench as f64;
-
-        scenarios.push(ScenarioResult {
-            name: "sequential_stream".to_string(),
-            description: format!(
-                "Sequential load of {} layers with prefetch",
-                layers_to_bench
-            ),
-            metrics: vec![
-                Metric {
-                    name: "layers_loaded".into(),
-                    value: layers_to_bench as f64,
-                    unit: "count".into(),
-                },
-                Metric {
-                    name: "total_mb".into(),
-                    value: total_mb,
-                    unit: "MB".into(),
-                },
-                Metric {
-                    name: "total_time_ms".into(),
-                    value: seq_time.as_secs_f64() * 1000.0,
-                    unit: "ms".into(),
-                },
-                Metric {
-                    name: "avg_per_layer_ms".into(),
-                    value: avg_per_layer,
-                    unit: "ms".into(),
-                },
-                Metric {
-                    name: "bandwidth_mb_s".into(),
-                    value: avg_bandwidth,
-                    unit: "MB/s".into(),
-                },
-            ],
-        });
-
-        // Scenario 4: Warm cache (re-read same layers)
-        let start = Instant::now();
-        let mut cache_hits = 0usize;
-        for i in 0..layers_to_bench {
-            if cache.get(i as u32).is_some() {
-                cache_hits += 1;
-            }
-        }
-        let warm_time = start.elapsed();
-        cache_efficiency = cache_hits as f64 / layers_to_bench as f64 * 100.0;
-
-        scenarios.push(ScenarioResult {
-            name: "warm_cache".to_string(),
-            description: "Layer access from LRU cache (no SSD I/O)".to_string(),
-            metrics: vec![
-                Metric {
-                    name: "lookups".into(),
-                    value: layers_to_bench as f64,
-                    unit: "count".into(),
-                },
-                Metric {
-                    name: "hits".into(),
-                    value: cache_hits as f64,
-                    unit: "count".into(),
-                },
-                Metric {
-                    name: "hit_rate_pct".into(),
-                    value: cache_efficiency,
-                    unit: "%".into(),
-                },
-                Metric {
-                    name: "lookup_time_us".into(),
-                    value: warm_time.as_secs_f64() * 1_000_000.0,
-                    unit: "µs".into(),
-                },
-            ],
-        });
-
-        // Scenario 5: Full model forward pass estimate
-        let total_model_mb =
-            gguf.tensors.iter().map(|t| t.size_bytes).sum::<u64>() as f64 / (1024.0 * 1024.0);
-        let est_full_time = total_model_mb / avg_bandwidth;
-
-        scenarios.push(ScenarioResult {
-            name: "forward_pass_estimate".to_string(),
-            description: "Estimated full forward pass timing (I/O bound)".to_string(),
-            metrics: vec![
-                Metric {
-                    name: "total_model_mb".into(),
-                    value: total_model_mb,
-                    unit: "MB".into(),
-                },
-                Metric {
-                    name: "total_model_gb".into(),
-                    value: total_model_mb / 1024.0,
-                    unit: "GB".into(),
-                },
-                Metric {
-                    name: "est_forward_pass_s".into(),
-                    value: est_full_time,
-                    unit: "s".into(),
-                },
-                Metric {
-                    name: "est_decode_tok_s".into(),
-                    value: 1.0 / est_full_time,
-                    unit: "tok/s".into(),
-                },
-                Metric {
-                    name: "est_prefill_tok_s".into(),
-                    value: n_layers as f64 / est_full_time,
-                    unit: "tok/s".into(),
-                },
-            ],
-        });
-
-        // Scenario 6: Cache budget analysis
-        let layers_in_budget =
-            (budget as f64 / (total_model_mb * 1024.0 * 1024.0 / n_layers as f64)) as usize;
-        let pct_cached = (layers_in_budget as f64 / n_layers as f64 * 100.0).min(100.0);
-
-        scenarios.push(ScenarioResult {
-            name: "cache_analysis".to_string(),
-            description: "Memory budget vs model size analysis".to_string(),
-            metrics: vec![
-                Metric {
-                    name: "budget_gb".into(),
-                    value: budget as f64 / (1024.0 * 1024.0 * 1024.0),
-                    unit: "GB".into(),
-                },
-                Metric {
-                    name: "model_gb".into(),
-                    value: total_model_mb / 1024.0,
-                    unit: "GB".into(),
-                },
-                Metric {
-                    name: "layers_in_budget".into(),
-                    value: layers_in_budget as f64,
-                    unit: "layers".into(),
-                },
-                Metric {
-                    name: "pct_cached".into(),
-                    value: pct_cached,
-                    unit: "%".into(),
-                },
-                Metric {
-                    name: "cache_used_mb".into(),
-                    value: cache.used_bytes() as f64 / (1024.0 * 1024.0),
-                    unit: "MB".into(),
-                },
-                Metric {
-                    name: "cache_hits".into(),
-                    value: cache.stats().hits as f64,
-                    unit: "count".into(),
-                },
-                Metric {
-                    name: "cache_misses".into(),
-                    value: cache.stats().misses as f64,
-                    unit: "count".into(),
-                },
-                Metric {
-                    name: "cache_evictions".into(),
-                    value: cache.stats().evictions as f64,
-                    unit: "count".into(),
-                },
-            ],
-        });
-    }
-
-    let total_duration = total_start.elapsed();
-
-    // Compute summary estimates
-    let total_model_mb =
-        gguf.tensors.iter().map(|t| t.size_bytes).sum::<u64>() as f64 / (1024.0 * 1024.0);
-    let est_forward = if avg_bandwidth > 0.0 {
-        total_model_mb / avg_bandwidth
+fn rate(tokens: usize, ms: f64) -> f64 {
+    if ms > 0.0 {
+        tokens as f64 / (ms / 1e3)
     } else {
         0.0
-    };
+    }
+}
 
-    let summary = BenchmarkSummary {
-        total_duration_ms: total_duration.as_secs_f64() * 1000.0,
-        est_prefill_tok_per_sec: if est_forward > 0.0 {
-            n_layers as f64 / est_forward
-        } else {
-            0.0
-        },
-        est_decode_tok_per_sec: if est_forward > 0.0 {
-            1.0 / est_forward
-        } else {
-            0.0
-        },
-        ssd_bandwidth_mb_per_sec: avg_bandwidth,
-        memory_budget_bytes: budget,
-        cache_efficiency_pct: cache_efficiency,
-    };
+/// Load the model and time a real prompt evaluation and a real greedy decode.
+pub fn run_benchmark_structured(model_path: &Path, budget: usize) -> Result<BenchmarkResults> {
+    let t = Instant::now();
+    let engine = Engine::open(model_path, budget)?;
+    let load_ms = t.elapsed().as_secs_f64() * 1e3;
+    let p = engine.params();
+    if p.n_ctx < 4 {
+        bail!("model context ({}) is too small to benchmark", p.n_ctx);
+    }
+
+    // Build a prompt of the wanted length by repeating a fixed text.
+    let n_prefill = PREFILL_TOKENS.min(p.n_ctx / 2).max(1);
+    let n_decode = DECODE_TOKENS.min(p.n_ctx - n_prefill - 1).max(1);
+    let tok = engine.tokenizer();
+    let mut tokens = tok.encode(BENCH_TEXT);
+    if tokens.is_empty() {
+        bail!("tokenizer produced no tokens for the benchmark text");
+    }
+    let body = tok.encode_with(BENCH_TEXT, false, false);
+    while tokens.len() < n_prefill && !body.is_empty() {
+        tokens.extend_from_slice(&body);
+    }
+    tokens.truncate(n_prefill);
+
+    let mut session = engine.new_session();
+    let t = Instant::now();
+    let mut logits = engine.eval(&mut session, &tokens, Output::LastLogits)?;
+    let prefill_ms = t.elapsed().as_secs_f64() * 1e3;
+
+    let t = Instant::now();
+    for _ in 0..n_decode {
+        let mut best = 0usize;
+        for (i, x) in logits.iter().enumerate() {
+            if *x > logits[best] {
+                best = i;
+            }
+        }
+        logits = engine.eval(&mut session, &[best as u32], Output::LastLogits)?;
+    }
+    let decode_ms = t.elapsed().as_secs_f64() * 1e3;
 
     Ok(BenchmarkResults {
-        model_info,
-        scenarios,
-        summary,
+        model_path: model_path.display().to_string(),
+        architecture: p.arch.clone(),
+        file_size_bytes: engine.gguf().file_size,
+        n_layers: p.n_layer,
+        n_embd: p.n_embd,
+        n_vocab: p.n_vocab,
+        memory_budget_bytes: budget,
+        resident_layers: engine.resident_layers(),
+        streamed_bytes_per_pass: engine.streamed_bytes_per_pass(),
+        load_ms,
+        prefill_tokens: tokens.len(),
+        prefill_ms,
+        decode_tokens: n_decode,
+        decode_ms,
     })
 }
 
-fn print_results(results: &BenchmarkResults) {
-    println!("╔══════════════════════════════════════════════════════════════╗");
-    println!("║              ssd-llm Benchmark Suite v0.9.0                ║");
-    println!("╠══════════════════════════════════════════════════════════════╣");
-
-    let mi = &results.model_info;
-    println!("║ Model: {:<52} ║", truncate(&mi.path, 52));
+/// Run the benchmark and print a human-readable report.
+pub fn run_benchmark(model_path: &Path, budget: usize) -> Result<()> {
+    let r = run_benchmark_structured(model_path, budget)?;
+    println!("=== ssd-llm benchmark (measured) ===");
+    println!("Model:             {}", r.model_path);
     println!(
-        "║ Arch: {:<12}  Layers: {:<5}  Embd: {:<6}  Heads: {}/{:<3}║",
-        mi.architecture, mi.layers, mi.n_embd, mi.n_head, mi.n_head_kv
+        "Architecture:      {} ({} layers, {} embd)",
+        r.architecture, r.n_layers, r.n_embd
     );
     println!(
-        "║ Tensors: {:<8}  Size: {:.2} GB  Vocab: {:<17}║",
-        mi.tensors,
-        mi.file_size_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
-        mi.vocab_size
-    );
-    println!("╠══════════════════════════════════════════════════════════════╣");
-
-    for scenario in &results.scenarios {
-        println!("║ {:^60} ║", scenario.name.to_uppercase());
-        println!("║ {:<60} ║", truncate(&scenario.description, 60));
-        for m in &scenario.metrics {
-            let val_str = if m.value > 1000.0 {
-                format!("{:.0}", m.value)
-            } else if m.value > 1.0 {
-                format!("{:.2}", m.value)
-            } else {
-                format!("{:.4}", m.value)
-            };
-            println!("║   {:<30} {:>15} {:<10} ║", m.name, val_str, m.unit);
-        }
-        println!("╠══════════════════════════════════════════════════════════════╣");
-    }
-
-    let s = &results.summary;
-    println!("║                        SUMMARY                              ║");
-    println!("╠══════════════════════════════════════════════════════════════╣");
-    println!(
-        "║  SSD Bandwidth:      {:>10.0} MB/s                       ║",
-        s.ssd_bandwidth_mb_per_sec
+        "File size:         {:.2} GB",
+        r.file_size_bytes as f64 / GIB
     );
     println!(
-        "║  Est. Decode:        {:>10.1} tok/s                      ║",
-        s.est_decode_tok_per_sec
+        "Memory budget:     {:.2} GB",
+        r.memory_budget_bytes as f64 / GIB
+    );
+    println!("Layers in RAM:     {} of {}", r.resident_layers, r.n_layers);
+    println!(
+        "SSD read per pass: {:.2} GB",
+        r.streamed_bytes_per_pass as f64 / GIB
+    );
+    println!("Load time:         {:.0} ms", r.load_ms);
+    println!(
+        "Prompt processing: {:.2} tok/s ({} tokens in {:.0} ms)",
+        r.prefill_tok_per_sec(),
+        r.prefill_tokens,
+        r.prefill_ms
     );
     println!(
-        "║  Est. Prefill:       {:>10.1} tok/s                      ║",
-        s.est_prefill_tok_per_sec
+        "Decode:            {:.2} tok/s ({} tokens in {:.0} ms)",
+        r.decode_tok_per_sec(),
+        r.decode_tokens,
+        r.decode_ms
     );
-    println!(
-        "║  Cache Efficiency:   {:>10.1}%                           ║",
-        s.cache_efficiency_pct
-    );
-    println!(
-        "║  Memory Budget:      {:>10.2} GB                         ║",
-        s.memory_budget_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
-    );
-    println!(
-        "║  Total Bench Time:   {:>10.2} ms                         ║",
-        s.total_duration_ms
-    );
-    println!("╚══════════════════════════════════════════════════════════════╝");
+    Ok(())
 }
 
-fn truncate(s: &str, max: usize) -> String {
-    if s.len() <= max {
-        s.to_string()
-    } else {
-        format!("...{}", &s[s.len() - max + 3..])
-    }
-}
-
-/// Run benchmark and return JSON string
+/// Run the benchmark and return JSON.
 pub fn run_benchmark_json(model_path: &Path, budget: usize) -> Result<String> {
-    let results = run_benchmark_structured(model_path, budget)?;
-    Ok(results.to_json())
+    Ok(run_benchmark_structured(model_path, budget)?.to_json())
 }
 
-/// Generate a markdown benchmark report
+/// Run the benchmark and return a Markdown table.
 pub fn run_benchmark_markdown(model_path: &Path, budget: usize) -> Result<String> {
-    let results = run_benchmark_structured(model_path, budget)?;
-    Ok(results.to_markdown())
-}
-
-impl BenchmarkResults {
-    /// Render results as a markdown report
-    pub fn to_markdown(&self) -> String {
-        let mut md = String::new();
-
-        md.push_str("# ssd-llm Benchmark Report\n\n");
-        md.push_str("## Model Information\n\n");
-        md.push_str("| Property | Value |\n");
-        md.push_str("|----------|-------|\n");
-        md.push_str(&format!(
-            "| Architecture | {} |\n",
-            self.model_info.architecture
-        ));
-        md.push_str(&format!("| Layers | {} |\n", self.model_info.layers));
-        md.push_str(&format!("| Embedding dim | {} |\n", self.model_info.n_embd));
-        md.push_str(&format!(
-            "| Heads (Q/KV) | {} / {} |\n",
-            self.model_info.n_head, self.model_info.n_head_kv
-        ));
-        md.push_str(&format!(
-            "| Vocab size | {} |\n",
-            self.model_info.vocab_size
-        ));
-        md.push_str(&format!("| Tensors | {} |\n", self.model_info.tensors));
-        md.push_str(&format!(
-            "| File size | {:.2} GB |\n\n",
-            self.model_info.file_size_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
-        ));
-
-        md.push_str("## Benchmark Scenarios\n\n");
-
-        for scenario in &self.scenarios {
-            md.push_str(&format!("### {}\n\n", scenario.name));
-            md.push_str(&format!("_{}_\n\n", scenario.description));
-            md.push_str("| Metric | Value | Unit |\n");
-            md.push_str("|--------|------:|------|\n");
-            for m in &scenario.metrics {
-                let val_str = if m.value > 1000.0 {
-                    format!("{:.0}", m.value)
-                } else if m.value > 1.0 {
-                    format!("{:.2}", m.value)
-                } else {
-                    format!("{:.4}", m.value)
-                };
-                md.push_str(&format!("| {} | {} | {} |\n", m.name, val_str, m.unit));
-            }
-            md.push('\n');
-        }
-
-        md.push_str("## Summary\n\n");
-        md.push_str("| Metric | Value |\n");
-        md.push_str("|--------|------:|\n");
-        md.push_str(&format!(
-            "| SSD Bandwidth | {:.0} MB/s |\n",
-            self.summary.ssd_bandwidth_mb_per_sec
-        ));
-        md.push_str(&format!(
-            "| Est. Decode | {:.1} tok/s |\n",
-            self.summary.est_decode_tok_per_sec
-        ));
-        md.push_str(&format!(
-            "| Est. Prefill | {:.1} tok/s |\n",
-            self.summary.est_prefill_tok_per_sec
-        ));
-        md.push_str(&format!(
-            "| Cache Efficiency | {:.1}% |\n",
-            self.summary.cache_efficiency_pct
-        ));
-        md.push_str(&format!(
-            "| Memory Budget | {:.2} GB |\n",
-            self.summary.memory_budget_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
-        ));
-        md.push_str(&format!(
-            "| Total Bench Time | {:.2} ms |\n\n",
-            self.summary.total_duration_ms
-        ));
-
-        md
-    }
+    Ok(run_benchmark_structured(model_path, budget)?.to_markdown())
 }
 
 /// Quantization comparison results for the benchmark report
@@ -760,98 +353,46 @@ pub fn quantization_report_markdown(d_out: usize, d_in: usize) -> String {
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_benchmark_results_to_json() {
-        let results = BenchmarkResults {
-            model_info: ModelInfo {
-                path: "test.gguf".into(),
-                tensors: 100,
-                layers: 32,
-                n_embd: 4096,
-                n_head: 32,
-                n_head_kv: 8,
-                vocab_size: 32000,
-                file_size_bytes: 4_000_000_000,
-                architecture: "llama".into(),
-            },
-            scenarios: vec![ScenarioResult {
-                name: "cold_load".into(),
-                description: "Cold layer load".into(),
-                metrics: vec![Metric {
-                    name: "load_time_ms".into(),
-                    value: 5.5,
-                    unit: "ms".into(),
-                }],
-            }],
-            summary: BenchmarkSummary {
-                total_duration_ms: 100.0,
-                est_prefill_tok_per_sec: 50.0,
-                est_decode_tok_per_sec: 10.0,
-                ssd_bandwidth_mb_per_sec: 3000.0,
-                memory_budget_bytes: 8_589_934_592,
-                cache_efficiency_pct: 95.0,
-            },
-        };
-
-        let json = results.to_json();
-        assert!(json.contains("\"architecture\": \"llama\""));
-        assert!(json.contains("\"cold_load\""));
-        assert!(json.contains("\"est_decode_tok_per_sec\""));
+    fn sample() -> BenchmarkResults {
+        BenchmarkResults {
+            model_path: "m \"q\".gguf".to_string(),
+            architecture: "llama".to_string(),
+            file_size_bytes: 2 * 1024 * 1024 * 1024,
+            n_layers: 4,
+            n_embd: 64,
+            n_vocab: 100,
+            memory_budget_bytes: 1024 * 1024 * 1024,
+            resident_layers: 2,
+            streamed_bytes_per_pass: 1024,
+            load_ms: 10.0,
+            prefill_tokens: 100,
+            prefill_ms: 500.0,
+            decode_tokens: 10,
+            decode_ms: 1000.0,
+        }
     }
 
     #[test]
-    fn test_truncate() {
-        assert_eq!(truncate("short", 20), "short");
-        assert_eq!(
-            truncate("a very long string that should be truncated", 20),
-            "...ould be truncated"
-        );
+    fn rates_come_from_measured_times() {
+        let r = sample();
+        assert!((r.prefill_tok_per_sec() - 200.0).abs() < 1e-9);
+        assert!((r.decode_tok_per_sec() - 10.0).abs() < 1e-9);
+        assert_eq!(rate(5, 0.0), 0.0);
     }
 
     #[test]
-    fn test_escape_json() {
-        assert_eq!(escape_json("hello\"world"), "hello\\\"world");
-        assert_eq!(escape_json("line\nnewline"), "line\\nnewline");
+    fn json_is_valid_and_escaped() {
+        let v: serde_json::Value = serde_json::from_str(&sample().to_json()).unwrap();
+        assert_eq!(v["model"]["path"], "m \"q\".gguf");
+        assert_eq!(v["decode"]["tokens"], 10);
+        assert_eq!(v["resident_layers"], 2);
     }
 
     #[test]
-    fn test_benchmark_results_to_markdown() {
-        let results = BenchmarkResults {
-            model_info: ModelInfo {
-                path: "test.gguf".into(),
-                tensors: 100,
-                layers: 32,
-                n_embd: 4096,
-                n_head: 32,
-                n_head_kv: 8,
-                vocab_size: 32000,
-                file_size_bytes: 4_000_000_000,
-                architecture: "llama".into(),
-            },
-            scenarios: vec![ScenarioResult {
-                name: "cold_load".into(),
-                description: "Cold layer load test".into(),
-                metrics: vec![Metric {
-                    name: "load_time_ms".into(),
-                    value: 5.5,
-                    unit: "ms".into(),
-                }],
-            }],
-            summary: BenchmarkSummary {
-                total_duration_ms: 100.0,
-                est_prefill_tok_per_sec: 50.0,
-                est_decode_tok_per_sec: 10.0,
-                ssd_bandwidth_mb_per_sec: 3000.0,
-                memory_budget_bytes: 8_589_934_592,
-                cache_efficiency_pct: 95.0,
-            },
-        };
-
-        let md = results.to_markdown();
-        assert!(md.contains("# ssd-llm Benchmark Report"));
-        assert!(md.contains("| Architecture | llama |"));
-        assert!(md.contains("### cold_load"));
-        assert!(md.contains("| SSD Bandwidth |"));
+    fn markdown_has_measured_rows() {
+        let md = sample().to_markdown();
+        assert!(md.contains("| Layers in RAM | 2 of 4 |"));
+        assert!(md.contains("| Decode | 10.00 tok/s (10 tokens) |"));
     }
 
     #[test]
