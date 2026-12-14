@@ -2,7 +2,9 @@
 name = "ssd-llm"
 version = "2.0.0"
 edition = "2021"
-description = "Run 70B+ LLMs on Apple Silicon by using SSD as extended memory"
+description = "Run GGUF language models, streaming the layers that do not fit in RAM from SSD; Ollama- and OpenAI-compatible server"
+readme = "README.md"
+exclude = ["reports/", "research_notes/", ".github/", "packaging/", ".claude/"]
 license = "MIT"
 repository = "https://github.com/quantumnic/ssd-llm"
 keywords = ["llm", "apple-silicon", "inference", "ssd", "mmap"]
