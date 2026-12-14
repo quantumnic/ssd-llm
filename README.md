@@ -10,7 +10,7 @@ APIs, so existing clients work against it.
 
 Its output is checked against llama.cpp: for every supported architecture and
 quantization format, the token probabilities match the reference to within
-0.002 in log-probability (see [Correctness](#correctness)).
+0.003 in log-probability (see [Correctness](#correctness)).
 
 ## What to expect
 
