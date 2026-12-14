@@ -5,8 +5,12 @@ Starts `llama-server` (CPU only, for determinism) on a GGUF file and records,
 for each prompt: the prompt token ids, the greedy continuation token ids and
 the top log-probabilities at every generated position.
 
-Usage: scripts/gen_reference.py MODEL.gguf OUT.json [--n 24] [--prompt-file F]
-       [--lora ADAPTER.gguf ...] [--lora-scale S]
+Usage: scripts/gen_reference.py MODEL.gguf OUT.json [--n 24] [--ctx 512]
+                                [--prompts P ...] [--prompt-file F]
+                                [--lora ADAPTER.gguf ...] [--lora-scale S]
+
+Use a long prompt (--prompt-file) and a larger --ctx to exercise
+sliding-window attention, whose window is several hundred tokens or more.
 
 With --lora, llama-server applies the adapters (all at --lora-scale)
 through `--lora-scaled`. Use an F32 base and F32 adapter for exact
@@ -43,12 +47,16 @@ def main():
     ap.add_argument("out")
     ap.add_argument("--n", type=int, default=24)
     ap.add_argument("--port", type=int, default=18099)
+    ap.add_argument("--ctx", type=int, default=512)
     ap.add_argument("--prompts", nargs="*", default=PROMPTS)
     ap.add_argument("--lora", action="append", default=[],
                     help="LoRA adapter GGUF to apply (repeatable)")
     ap.add_argument("--lora-scale", type=float, default=1.0,
                     help="scale for every --lora adapter")
+    ap.add_argument("--prompt-file", help="use the contents of this file as the only prompt")
     args = ap.parse_args()
+    if args.prompt_file:
+        args.prompts = [open(args.prompt_file, encoding="utf-8").read()]
 
     lora_args = []
     if args.lora:
@@ -56,22 +64,28 @@ def main():
 
     proc = subprocess.Popen(
         ["llama-server", "-m", args.model, "--port", str(args.port), "-ngl", "0",
-         "-c", "512", "--no-webui", "-np", "1",
+         "-c", str(args.ctx), "--no-webui", "-np", "1",
          # Full-precision KV cache: the default (f16) adds ~1e-2 of noise to
          # log-probabilities, which would hide real discrepancies.
-         "-ctk", "f32", "-ctv", "f32", "-fa", "off"] + lora_args,
+         "-ctk", "f32", "-ctv", "f32", "-fa", "off",
+         # Keep every operation on the CPU, also for batches that llama.cpp
+         # would otherwise hand to a GPU backend despite -ngl 0.
+         "--no-op-offload"] + lora_args,
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
     try:
-        for _ in range(600):
+        # Large F32 files can take minutes to load.
+        deadline = time.time() + 900
+        while True:
             try:
                 with urllib.request.urlopen(f"http://127.0.0.1:{args.port}/health", timeout=1) as r:
                     if r.status == 200:
                         break
             except Exception:
-                time.sleep(0.2)
-        else:
-            sys.exit("llama-server did not become ready")
+                pass
+            if time.time() > deadline or proc.poll() is not None:
+                sys.exit("llama-server did not become ready")
+            time.sleep(0.5)
 
         cases = []
         for prompt in args.prompts:

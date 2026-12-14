@@ -4,6 +4,23 @@
 
 ### Added
 
+- **`gemma2` architecture**: embedding scaling, post-attention and post-FFN
+  norms, GeGLU with ggml's f16-table GELU, attention and final logit
+  soft-capping, and alternating sliding-window/global attention layers (the
+  4096-token window itself is covered by unit tests and a 979-token Gemma 3
+  run, not by a Gemma 2 prompt longer than the window).
+  Verified against llama.cpp on Gemma 2 2B IT (Q4_K_M, worst log-probability
+  error 0.0028).
+- **`phi3` architecture**: fused QKV and gate/up tensors, partial rotary
+  embeddings, LongRoPE short factors with `rope.scaling.attn_factor`. The
+  context is capped at `rope.scaling.original_context_length` (4096), since
+  llama.cpp only switches to the long factors beyond it. Verified on
+  Phi-3.5-mini-instruct (Q4_K_M, worst error 0.0001) and Phi-4-mini-instruct
+  (Q4_K_M, worst error 0.0012).
+- **`gpt-4o` pre-tokenizer** (Phi-4 family) for byte-level BPE vocabularies.
+- `scripts/gen_reference.py`: `--ctx` and `--prompt-file` options (long
+  prompts for sliding-window checks), a time-based wait for large models, and
+  `--no-op-offload` so every operation stays on the CPU.
 - **Split GGUF models** (`llama-gguf-split` output, `name-00001-of-0000N.gguf`):
   opening any part loads the whole model; each part is mapped separately and
   layers that straddle two files are paged in and out per file. Missing parts,
@@ -52,6 +69,17 @@
   connected to inference: `server.max_batch`, `inference.tensor_parallel`,
   `sliding_window`, `sink_tokens`, `mmap_kv` and `kv_quantize`. Files that still
   contain them parse as before.
+
+### Not supported yet
+
+- `gemma3` is implemented (per-head Q/K norms, local/global RoPE bases,
+  sliding window) but still refused: on a code prompt Gemma 3 270M and 1B
+  differ from llama.cpp by up to 0.017 in log-probability, above the 0.005
+  tolerance, although tokenization and the other prompts match. An
+  independent f64 evaluation of the same graph differs from llama.cpp by
+  0.007 on the same prompt, so the gap looks like float rounding amplified
+  by the model rather than a wrong graph. It stays refused until that is
+  settled.
 
 ## v2.0.0 — Inference engine rewritten and verified against llama.cpp (2026-12-13)
 
