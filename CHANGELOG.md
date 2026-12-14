@@ -1,5 +1,13 @@
 # Changelog
 
+## v2.1.1 — First published release (2026-12-14)
+
+### Fixed
+
+- `Cargo.lock` is now committed. The release workflow and the Homebrew
+  formula build with `--locked`, which failed without it, so v2.1.0 was
+  tagged but never released. No code changes since v2.1.0.
+
 ## v2.1.0 — More models, formats and speed (2026-12-14)
 
 ### Added

@@ -1,6 +1,6 @@
 [package]
 name = "ssd-llm"
-version = "2.1.0"
+version = "2.1.1"
 edition = "2021"
 description = "Run GGUF language models, streaming the layers that do not fit in RAM from SSD; Ollama- and OpenAI-compatible server"
 readme = "README.md"
