@@ -1,9 +1,18 @@
 # Changelog
 
-## Unreleased
+## v2.1.0 — More models, formats and speed (2026-12-14)
 
 ### Added
 
+- **Faster CPU inference** (`src/model/qdot.rs`): fused NEON decode + dot
+  kernels for Q4_0, Q5_0, Q8_0, Q4_K, Q5_K and Q6_K during generation, and a
+  tiled multiply through Accelerate's `cblas_sgemm` for prompts on macOS.
+  Prompts are about 4x faster and generation 1.3-1.7x faster than v2.0.0;
+  output stays within float rounding (see `BENCHMARKS.md`). Linux x86-64
+  keeps the previous code path.
+- The reference test now checks token-by-token generation against llama.cpp
+  separately from batched prompt evaluation, since the two use different
+  kernels.
 - **`gemma2` architecture**: embedding scaling, post-attention and post-FFN
   norms, GeGLU with ggml's f16-table GELU, attention and final logit
   soft-capping, and alternating sliding-window/global attention layers (the

@@ -17,41 +17,37 @@ Every number here was measured; nothing is estimated. Reproduce with
 
 Tokens per second, higher is better.
 
-### Fused kernels and tiled prompt multiply (current revision)
+### Current revision
 
-The current revision adds fused NEON decode + dot kernels for generation and
-a tiled multiply through Accelerate's `cblas_sgemm` for prompts
-(`src/model/qdot.rs`). It was measured while other heavy jobs were running on
-the same machine (load average 17-27 on 16 cores), not on an idle machine.
-So the previous and current revisions were run alternately in the same
-window, 5 runs each with `ssd-llm bench`. The table gives the median, and
-llama.cpp was measured in the same window. Absolute numbers are lower than on
-an idle machine (compare llama.cpp's idle numbers in the next table), and
-llama.cpp's own numbers in this window were noisy (Qwen2.5: pp128 287 ± 210,
-tg32 29 ± 12).
+Generation uses fused NEON decode + dot kernels and prompts use a tiled
+multiply through Accelerate's `cblas_sgemm` (`src/model/qdot.rs`).
 
-| Model | prompt before | prompt now | llama.cpp prompt | decode before | decode now | llama.cpp decode |
-|---|---|---|---|---|---|---|
-| Qwen2.5 0.5B Q4_K_M | 205 | 883 | 287 | 37.9 | 47.7 | 29 |
-| TinyLlama 1.1B Q4_K_M | 95 | 386 | 240 | 24.0 | 36.0 | 69 |
-| Llama 3.2 1B Q4_K_M | 112 | 457 | 310 | 26.8 | 41.5 | 56 |
+The machine was not idle for this run: other work kept the load average
+around 16 on 16 cores. ssd-llm and llama.cpp were measured back to back under
+that same load (ssd-llm: median of 3 `ssd-llm bench` runs; llama.cpp:
+`llama-bench -r 3`), so compare the two columns with each other, not with the
+idle-machine table below.
 
-With fewer threads the comparison is less disturbed by the other load
-(`SSD_LLM_THREADS`, median of 4 alternating runs):
-
-| Model, threads | prompt before | prompt now | decode before | decode now |
+| Model | ssd-llm prompt | llama.cpp prompt | ssd-llm decode | llama.cpp decode |
 |---|---|---|---|---|
-| Qwen2.5 0.5B Q4_K_M, 4 | 155 | 915 | 40.9 | 66.2 |
-| Llama 3.2 1B Q4_K_M, 4 | 59 | 462 | 18.7 | 33.1 |
-| Llama 3.2 1B Q4_K_M, 1 | 17 | 214 | 5.3 | 9.2 |
+| Qwen2.5 0.5B Q4_K_M (0.46 GB) | 899 | 620 | 59 | 82 |
+| TinyLlama 1.1B Q4_K_M (0.62 GB) | 542 | 292 | 40 | 88 |
+| Llama 3.2 1B Q4_K_M (0.75 GB) | 580 | 332 | 45 | 70 |
 
-Prompt processing is now about 4x faster and, even in this loaded window,
-faster than llama.cpp's idle-machine CPU numbers in the next table.
-Accelerate runs the matrix products on the Apple matrix coprocessor and
-keeps its own threads even with `SSD_LLM_THREADS=1`. Generation is 1.3-1.7x
-faster. It is still behind llama.cpp, which quantizes activations to 8 bits
-and uses integer dot products. ssd-llm keeps activations in f32 so that its
-output stays within float rounding of the dequantize-then-multiply result.
+Larger models at the same revision, ssd-llm only:
+
+| Model | prompt | decode |
+|---|---|---|
+| Gemma 2 2B Q4_K_M (1.59 GB) | 90 | 23 |
+| Phi-3.5-mini Q4_K_M (2.23 GB) | 92 | 17 |
+
+Prompt processing is now 1.5-1.9x faster than llama.cpp's CPU backend in
+this comparison. Generation is still 1.4-2.2x slower: llama.cpp quantizes
+activations to 8 bits and uses integer dot products, while ssd-llm keeps
+activations in f32 so that its output stays within float rounding of the
+exact result. Compared with the previous revision of ssd-llm, prompts are
+about 4x faster and generation 1.3-1.7x faster (measured by alternating the
+two binaries under the same load).
 
 ### Previous revision, idle machine
 
@@ -70,12 +66,12 @@ path yet.
 ## Model does not fit in the budget
 
 Llama 3.2 1B Q4_K_M with `--memory-budget 200M` (no layer pinned, 0.54 GB of
-weights streamed per pass), measured at the previous revision, idle machine:
+weights streamed per pass), current revision, same loaded machine as above:
 
 | | Prompt | Decode |
 |---|---|---|
-| All layers in RAM | 149 tok/s | 34 tok/s |
-| All layers streamed | 137 tok/s | 23 tok/s |
+| All layers in RAM | 580 tok/s | 45 tok/s |
+| All layers streamed | 555 tok/s | 24 tok/s |
 
 Read this with care: the file was already in the operating system's file
 cache, so this measures the cost of the streaming code path, not of a cold

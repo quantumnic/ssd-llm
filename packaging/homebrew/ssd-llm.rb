@@ -19,10 +19,10 @@
 class SsdLlm < Formula
   desc "Run GGUF language models, streaming weights that do not fit in RAM from SSD"
   homepage "https://github.com/quantumnic/ssd-llm"
-  url "https://github.com/quantumnic/ssd-llm/archive/refs/tags/v2.0.0.tar.gz"
-  # TODO: PLACEHOLDER, not a real checksum. After the v2.0.0 tag has been
+  url "https://github.com/quantumnic/ssd-llm/archive/refs/tags/v2.1.0.tar.gz"
+  # TODO: PLACEHOLDER, not a real checksum. After the v2.1.0 tag has been
   # pushed, run:
-  #   curl -sL https://github.com/quantumnic/ssd-llm/archive/refs/tags/v2.0.0.tar.gz | shasum -a 256
+  #   curl -sL https://github.com/quantumnic/ssd-llm/archive/refs/tags/v2.1.0.tar.gz | shasum -a 256
   # and replace the value below (or run `brew fetch --formula ./ssd-llm.rb` and copy the reported hash).
   sha256 "0000000000000000000000000000000000000000000000000000000000000000"
   license "MIT"
