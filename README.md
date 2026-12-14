@@ -51,13 +51,13 @@ a binary that runs without any warning.
 
 ### Homebrew
 
-There is no published tap. The repository carries a formula that builds the
-tagged source with cargo; once a release tag exists and its `sha256` has been
-filled in (see the comment in the file), install it from a checkout:
+The formula builds the tagged source with cargo:
 
 ```bash
-brew install --formula ./packaging/homebrew/ssd-llm.rb
+brew install quantumnic/tap/ssd-llm
 ```
+
+A copy of the formula is kept in `packaging/homebrew/`.
 
 ### From source
 
