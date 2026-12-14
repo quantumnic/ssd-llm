@@ -1,402 +1,229 @@
-//! LoRA (Low-Rank Adaptation) adapter support
+//! LoRA (low-rank adaptation) adapters in llama.cpp's GGUF format.
 //!
-//! Loads LoRA adapters from GGUF files and applies them to base model weights
-//! at inference time. Supports multiple simultaneous adapters with configurable
-//! scaling factors.
+//! An adapter holds, for some weight matrices `W` of a base model, a pair
+//! `<name>.lora_a` / `<name>.lora_b`. The adapted model computes
+//! `y = W x + s * B (A x)` with `s = scale * alpha / rank` (or just `scale`
+//! when the adapter's alpha is 0), exactly like llama.cpp's runtime LoRA. The
+//! quantized base weights are never modified; the engine adds the low-rank
+//! term after each affected matrix product.
 //!
-//! LoRA decomposition: W' = W + (alpha/r) * B @ A
-//! where A is (r × d_in) and B is (d_out × r)
+//! GGUF shapes (innermost dimension first): `lora_a` is `[n_in, rank]`, so its
+//! memory holds `rank` rows of `n_in`; `lora_b` is `[rank, n_out]`, `n_out`
+//! rows of `rank`.
 
+use crate::inference::engine::dot;
 use crate::model::gguf::GgufFile;
-use crate::ssd::streamer::SsdStreamer;
+use crate::model::quant;
 use anyhow::{bail, Context, Result};
-use std::collections::HashMap;
+use rayon::prelude::*;
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use tracing::{debug, info, warn};
+use std::sync::Arc;
+use tracing::{info, warn};
 
-/// A single LoRA adapter loaded from a GGUF file
-pub struct LoraAdapter {
-    /// Path to the adapter GGUF file
-    pub path: PathBuf,
-    /// LoRA rank (r)
-    pub rank: usize,
-    /// LoRA alpha scaling factor
-    pub alpha: f32,
-    /// User-specified scaling multiplier (default 1.0)
-    pub scale: f32,
-    /// Loaded A and B matrices per tensor name
-    /// Key: base tensor name (e.g., "blk.0.attn_q.weight")
-    /// Value: (A matrix [r × d_in], B matrix [d_out × r])
-    pub adapters: HashMap<String, LoraWeight>,
-}
-
-/// A pair of LoRA low-rank matrices for a single weight
+/// The low-rank pair for one base matrix.
+#[derive(Debug)]
 pub struct LoraWeight {
-    /// A matrix: shape [r, d_in], stored row-major
-    pub lora_a: Vec<f32>,
-    /// B matrix: shape [d_out, r], stored row-major
-    pub lora_b: Vec<f32>,
-    /// Input dimension
-    pub d_in: usize,
-    /// Output dimension
-    pub d_out: usize,
-    /// Rank
+    /// `[rank][n_in]`, row-major
+    pub a: Vec<f32>,
+    /// `[n_out][rank]`, row-major
+    pub b: Vec<f32>,
+    pub n_in: usize,
+    pub n_out: usize,
     pub rank: usize,
 }
 
 impl LoraWeight {
-    /// Compute the LoRA delta: (alpha/r) * scale * B @ A
-    /// Returns a vector of size d_out × d_in (row-major)
-    pub fn compute_delta(&self, alpha: f32, scale: f32) -> Vec<f32> {
-        let factor = (alpha / self.rank as f32) * scale;
-        let mut delta = vec![0.0f32; self.d_out * self.d_in];
-
-        // B @ A: [d_out, r] @ [r, d_in] = [d_out, d_in]
-        for row in 0..self.d_out {
-            for col in 0..self.d_in {
-                let mut sum = 0.0f32;
-                for k in 0..self.rank {
-                    sum += self.lora_b[row * self.rank + k] * self.lora_a[k * self.d_in + col];
-                }
-                delta[row * self.d_in + col] = sum * factor;
-            }
-        }
-
-        delta
-    }
-
-    /// Apply the LoRA delta directly to a weight vector in-place
-    /// weight: [d_out × d_in] row-major, modified in-place
-    pub fn apply_to_weight(&self, weight: &mut [f32], alpha: f32, scale: f32) {
-        let factor = (alpha / self.rank as f32) * scale;
-
-        // B @ A added to weight: W' = W + factor * B @ A
-        for row in 0..self.d_out {
-            for col in 0..self.d_in {
-                let mut sum = 0.0f32;
-                for k in 0..self.rank {
-                    sum += self.lora_b[row * self.rank + k] * self.lora_a[k * self.d_in + col];
-                }
-                let idx = row * self.d_in + col;
-                if idx < weight.len() {
-                    weight[idx] += sum * factor;
-                }
-            }
+    /// Factor applied to `B (A x)`, as llama.cpp's
+    /// `llama_adapter_lora_weight::get_scale`.
+    pub fn factor(&self, alpha: f32, scale: f32) -> f32 {
+        if alpha != 0.0 {
+            scale * alpha / self.rank as f32
+        } else {
+            scale
         }
     }
+
+    /// `out[t] += factor * B (A x[t])` for `t` input vectors of `n_in`
+    /// (`out` holds `t` vectors of `n_out`).
+    pub fn apply(&self, factor: f32, x: &[f32], t: usize, out: &mut [f32]) {
+        let (r, n_in, n_out) = (self.rank, self.n_in, self.n_out);
+        debug_assert_eq!(x.len(), t * n_in);
+        debug_assert_eq!(out.len(), t * n_out);
+        let mut ax = vec![0.0f32; t * r];
+        ax.par_chunks_mut(r).enumerate().for_each(|(ti, o)| {
+            let xt = &x[ti * n_in..(ti + 1) * n_in];
+            for (k, v) in o.iter_mut().enumerate() {
+                *v = dot(&self.a[k * n_in..(k + 1) * n_in], xt);
+            }
+        });
+        let rows_per_task = 1024;
+        for (ti, o) in out.chunks_exact_mut(n_out).enumerate() {
+            let axt = &ax[ti * r..(ti + 1) * r];
+            o.par_chunks_mut(rows_per_task)
+                .enumerate()
+                .for_each(|(ci, chunk)| {
+                    for (i, v) in chunk.iter_mut().enumerate() {
+                        let row = ci * rows_per_task + i;
+                        *v += factor * dot(&self.b[row * r..(row + 1) * r], axt);
+                    }
+                });
+        }
+    }
+}
+
+/// A LoRA adapter loaded from a GGUF file.
+pub struct LoraAdapter {
+    pub path: PathBuf,
+    /// `general.architecture` of the adapter; must equal the base model's
+    pub arch: String,
+    /// `adapter.lora.alpha` (0 when absent: the factor is then just `scale`)
+    pub alpha: f32,
+    /// User multiplier (`--lora-scale`)
+    pub scale: f32,
+    /// Base tensor name → low-rank pair
+    pub weights: BTreeMap<String, Arc<LoraWeight>>,
 }
 
 impl LoraAdapter {
-    /// Load a LoRA adapter from a GGUF file
+    /// Load and validate an adapter the way llama.cpp's
+    /// `llama_adapter_lora_init` does. Shapes against the base model are
+    /// checked when the engine attaches it.
     pub fn load(path: &Path, scale: f32) -> Result<Self> {
-        let gguf = GgufFile::open(path)
-            .with_context(|| format!("Failed to open LoRA adapter: {}", path.display()))?;
+        Self::load_inner(path, scale)
+            .with_context(|| format!("Cannot load LoRA adapter {}", path.display()))
+    }
 
-        let streamer = SsdStreamer::new(path, 512 * 1024 * 1024)?;
+    fn load_inner(path: &Path, scale: f32) -> Result<Self> {
+        if !scale.is_finite() {
+            bail!("invalid LoRA scale {}", scale);
+        }
+        let gguf = GgufFile::open(path)?;
+        if gguf.shard_count() > 1 {
+            bail!("split adapter files are not supported");
+        }
+        match gguf.get_str("general.type") {
+            Some("adapter") => {}
+            other => bail!(
+                "expected general.type to be 'adapter', but got: {}",
+                other.unwrap_or("(none)")
+            ),
+        }
+        match gguf.get_str("adapter.type") {
+            Some("lora") => {}
+            other => bail!(
+                "expected adapter.type to be 'lora', but got: {}",
+                other.unwrap_or("(none)")
+            ),
+        }
+        if gguf
+            .metadata
+            .contains_key("adapter.alora.invocation_tokens")
+        {
+            bail!("activated LoRA (aLoRA) adapters are not supported");
+        }
+        let arch = gguf
+            .get_str("general.architecture")
+            .ok_or_else(|| anyhow::anyhow!("adapter has no general.architecture"))?
+            .to_string();
+        let alpha = gguf.get_f32("adapter.lora.alpha").unwrap_or(0.0);
+        if !alpha.is_finite() {
+            bail!("invalid adapter.lora.alpha {}", alpha);
+        }
 
-        // Try to read LoRA parameters from GGUF metadata
-        let rank = gguf
-            .get_u32("adapter.lora.rank")
-            .or_else(|| gguf.get_u32("training.lora.rank"))
-            .unwrap_or(16) as usize;
+        // Pair up tensors by base name, with llama.cpp's naming rules.
+        let mut pairs: BTreeMap<String, (Option<usize>, Option<usize>)> = BTreeMap::new();
+        for (i, t) in gguf.tensors.iter().enumerate() {
+            if let Some(base) = t.name.strip_suffix(".lora_a") {
+                pairs.entry(base.to_string()).or_default().0 = Some(i);
+            } else if let Some(base) = t.name.strip_suffix(".lora_b") {
+                pairs.entry(base.to_string()).or_default().1 = Some(i);
+            } else if t.name.ends_with("_norm.weight") {
+                // llama.cpp ignores norm vectors in adapters too.
+                warn!("LoRA adapter: ignoring tensor '{}'", t.name);
+            } else {
+                bail!("LoRA tensor '{}' has unexpected suffix", t.name);
+            }
+        }
 
-        let alpha = gguf
-            .get_f32("adapter.lora.alpha")
-            .or_else(|| gguf.get_f32("training.lora.alpha"))
-            .unwrap_or(rank as f32);
+        let mut file = File::open(path)?;
+        let mut read = |i: usize| -> Result<Vec<f32>> {
+            let t = &gguf.tensors[i];
+            if t.dimensions.len() != 2 {
+                bail!(
+                    "LoRA tensor '{}' is not a matrix (shape {:?})",
+                    t.name,
+                    t.dimensions
+                );
+            }
+            if !quant::is_supported(t.dtype) {
+                bail!(
+                    "LoRA tensor '{}' has unsupported type {:?}",
+                    t.name,
+                    t.dtype
+                );
+            }
+            let n = (t.dimensions[0] * t.dimensions[1]) as usize;
+            let mut bytes = vec![0u8; t.size_bytes as usize];
+            file.seek(SeekFrom::Start(gguf.data_offset + t.offset))?;
+            file.read_exact(&mut bytes)?;
+            quant::dequantize_vec(t.dtype, &bytes, n)
+                .with_context(|| format!("cannot read LoRA tensor '{}'", t.name))
+        };
 
+        let mut weights = BTreeMap::new();
+        for (base, pair) in pairs {
+            let (Some(ia), Some(ib)) = pair else {
+                bail!("LoRA tensor pair for '{}' is missing one component", base);
+            };
+            let (ta, tb) = (&gguf.tensors[ia], &gguf.tensors[ib]);
+            let a = read(ia)?;
+            let b = read(ib)?;
+            // a: [n_in, rank], b: [rank, n_out]
+            let (n_in, rank) = (ta.dimensions[0] as usize, ta.dimensions[1] as usize);
+            let (b_rank, n_out) = (tb.dimensions[0] as usize, tb.dimensions[1] as usize);
+            if rank != b_rank {
+                bail!(
+                    "lora_a tensor of '{}' is not transposed (rank {} vs {})",
+                    base,
+                    rank,
+                    b_rank
+                );
+            }
+            if rank == 0 {
+                bail!("LoRA tensor pair for '{}' has rank 0", base);
+            }
+            weights.insert(
+                base,
+                Arc::new(LoraWeight {
+                    a,
+                    b,
+                    n_in,
+                    n_out,
+                    rank,
+                }),
+            );
+        }
+        if weights.is_empty() {
+            bail!("adapter contains no lora_a/lora_b tensor pairs");
+        }
         info!(
-            "Loading LoRA adapter: {} (rank={}, alpha={}, scale={})",
+            "LoRA adapter {}: {} matrices, alpha {}, scale {}",
             path.display(),
-            rank,
+            weights.len(),
             alpha,
             scale
         );
-
-        // Scan for LoRA tensor pairs (*.lora_a / *.lora_b)
-        let tensor_names: Vec<String> = gguf.tensor_names();
-        let mut adapters = HashMap::new();
-
-        // Collect all lora_a tensors and find matching lora_b
-        for name in &tensor_names {
-            if !name.ends_with(".lora_a") {
-                continue;
-            }
-
-            let base_name = name.strip_suffix(".lora_a").unwrap();
-            let b_name = format!("{}.lora_b", base_name);
-
-            if !tensor_names.contains(&b_name) {
-                warn!("LoRA tensor {} has no matching B matrix, skipping", name);
-                continue;
-            }
-
-            let a_info = gguf.find_tensor(name).unwrap();
-            let b_info = gguf.find_tensor(&b_name).unwrap();
-
-            let lora_a = streamer.load_tensor_f32(a_info)?;
-            let lora_b = streamer.load_tensor_f32(b_info)?;
-
-            // A: [r, d_in], B: [d_out, r]
-            let a_dims = &a_info.dimensions;
-            let b_dims = &b_info.dimensions;
-
-            let (a_rank, d_in) = if a_dims.len() >= 2 {
-                (a_dims[0] as usize, a_dims[1] as usize)
-            } else {
-                let total = a_dims.iter().product::<u64>() as usize;
-                (rank, total / rank)
-            };
-
-            let (d_out, b_rank) = if b_dims.len() >= 2 {
-                (b_dims[0] as usize, b_dims[1] as usize)
-            } else {
-                let total = b_dims.iter().product::<u64>() as usize;
-                (total / rank, rank)
-            };
-
-            if a_rank != b_rank {
-                warn!(
-                    "LoRA rank mismatch for {}: A rank={}, B rank={}",
-                    base_name, a_rank, b_rank
-                );
-                continue;
-            }
-
-            debug!(
-                "LoRA adapter: {} -> rank={}, d_in={}, d_out={}",
-                base_name, a_rank, d_in, d_out
-            );
-
-            adapters.insert(
-                base_name.to_string(),
-                LoraWeight {
-                    lora_a,
-                    lora_b,
-                    d_in,
-                    d_out,
-                    rank: a_rank,
-                },
-            );
-        }
-
-        if adapters.is_empty() {
-            bail!(
-                "No LoRA adapter pairs found in {}. Expected tensors named *.lora_a / *.lora_b",
-                path.display()
-            );
-        }
-
-        info!(
-            "Loaded LoRA adapter with {} weight pairs from {}",
-            adapters.len(),
-            path.display()
-        );
-
         Ok(Self {
             path: path.to_path_buf(),
-            rank,
+            arch,
             alpha,
             scale,
-            adapters,
+            weights,
         })
     }
-
-    /// Check if this adapter has weights for a given tensor name
-    pub fn has_weight(&self, tensor_name: &str) -> bool {
-        self.adapters.contains_key(tensor_name)
-    }
-
-    /// Get the effective scale factor: alpha / rank * user_scale
-    pub fn effective_scale(&self) -> f32 {
-        (self.alpha / self.rank as f32) * self.scale
-    }
-}
-
-/// Manager for multiple LoRA adapters with hot-swapping support
-pub struct LoraManager {
-    /// Named adapters for hot-swap support: (name, adapter)
-    adapters: Vec<(String, LoraAdapter)>,
-    /// Set of currently active adapter names (subset of loaded adapters)
-    active: std::collections::HashSet<String>,
-    /// Cache of merged deltas: tensor_name -> pre-computed delta vector
-    delta_cache: HashMap<String, Vec<f32>>,
-    /// Generation counter — incremented on any adapter change, invalidates cache
-    generation: u64,
-    /// Generation at which delta_cache was last computed
-    cache_generation: u64,
-}
-
-impl LoraManager {
-    pub fn new() -> Self {
-        Self {
-            adapters: Vec::new(),
-            active: std::collections::HashSet::new(),
-            delta_cache: HashMap::new(),
-            generation: 0,
-            cache_generation: 0,
-        }
-    }
-
-    /// Load and add a LoRA adapter with auto-generated name
-    pub fn add_adapter(&mut self, path: &Path, scale: f32) -> Result<()> {
-        let name = path
-            .file_stem()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_else(|| format!("adapter_{}", self.adapters.len()));
-        self.add_named_adapter(&name, path, scale)
-    }
-
-    /// Load and add a LoRA adapter with explicit name
-    pub fn add_named_adapter(&mut self, name: &str, path: &Path, scale: f32) -> Result<()> {
-        // Remove existing adapter with same name if present
-        self.adapters.retain(|(n, _)| n != name);
-        self.active.remove(name);
-
-        let adapter = LoraAdapter::load(path, scale)?;
-        let name_str = name.to_string();
-        self.active.insert(name_str.clone());
-        self.adapters.push((name_str, adapter));
-        self.generation += 1;
-        self.delta_cache.clear();
-        info!(
-            "Added and activated LoRA adapter '{}' from {}",
-            name,
-            path.display()
-        );
-        Ok(())
-    }
-
-    /// Hot-swap: activate a loaded adapter by name (no-op if already active)
-    pub fn activate(&mut self, name: &str) -> Result<()> {
-        if !self.adapters.iter().any(|(n, _)| n == name) {
-            bail!("LoRA adapter '{}' not loaded", name);
-        }
-        if self.active.insert(name.to_string()) {
-            self.generation += 1;
-            self.delta_cache.clear();
-            info!("Activated LoRA adapter '{}'", name);
-        }
-        Ok(())
-    }
-
-    /// Hot-swap: deactivate an adapter by name (keeps it loaded for fast re-activation)
-    pub fn deactivate(&mut self, name: &str) -> Result<()> {
-        if !self.adapters.iter().any(|(n, _)| n == name) {
-            bail!("LoRA adapter '{}' not loaded", name);
-        }
-        if self.active.remove(name) {
-            self.generation += 1;
-            self.delta_cache.clear();
-            info!("Deactivated LoRA adapter '{}'", name);
-        }
-        Ok(())
-    }
-
-    /// Unload an adapter entirely (frees memory)
-    pub fn remove_adapter(&mut self, name: &str) -> Result<()> {
-        let before = self.adapters.len();
-        self.adapters.retain(|(n, _)| n != name);
-        self.active.remove(name);
-        if self.adapters.len() == before {
-            bail!("LoRA adapter '{}' not found", name);
-        }
-        self.generation += 1;
-        self.delta_cache.clear();
-        info!("Removed LoRA adapter '{}'", name);
-        Ok(())
-    }
-
-    /// Update the scale of a loaded adapter
-    pub fn set_scale(&mut self, name: &str, scale: f32) -> Result<()> {
-        for (n, adapter) in &mut self.adapters {
-            if n == name {
-                adapter.scale = scale;
-                self.generation += 1;
-                self.delta_cache.clear();
-                info!("Updated LoRA adapter '{}' scale to {}", name, scale);
-                return Ok(());
-            }
-        }
-        bail!("LoRA adapter '{}' not found", name);
-    }
-
-    /// Apply all *active* LoRA adapters to a weight tensor in-place
-    pub fn apply_to_weight(&mut self, tensor_name: &str, weight: &mut [f32]) {
-        for (name, adapter) in &self.adapters {
-            if !self.active.contains(name) {
-                continue;
-            }
-            if let Some(lora_weight) = adapter.adapters.get(tensor_name) {
-                lora_weight.apply_to_weight(weight, adapter.alpha, adapter.scale);
-            }
-        }
-    }
-
-    /// Check if any active adapter has weights for this tensor
-    pub fn has_weight(&self, tensor_name: &str) -> bool {
-        self.adapters
-            .iter()
-            .filter(|(n, _)| self.active.contains(n))
-            .any(|(_, a)| a.adapters.contains_key(tensor_name))
-    }
-
-    /// Get the number of loaded adapters (active + inactive)
-    pub fn adapter_count(&self) -> usize {
-        self.adapters.len()
-    }
-
-    /// Get the number of currently active adapters
-    pub fn active_count(&self) -> usize {
-        self.active.len()
-    }
-
-    /// List all loaded adapters with their status
-    pub fn list(&self) -> Vec<(String, bool)> {
-        self.adapters
-            .iter()
-            .map(|(n, _)| (n.clone(), self.active.contains(n)))
-            .collect()
-    }
-
-    /// Get summary info for all loaded adapters
-    pub fn summary(&self) -> Vec<LoraAdapterInfo> {
-        self.adapters
-            .iter()
-            .map(|(name, a)| LoraAdapterInfo {
-                path: a.path.display().to_string(),
-                name: name.clone(),
-                active: self.active.contains(name),
-                rank: a.rank,
-                alpha: a.alpha,
-                scale: a.scale,
-                num_weights: a.adapters.len(),
-            })
-            .collect()
-    }
-
-    /// Return true if no adapters are loaded
-    pub fn is_empty(&self) -> bool {
-        self.adapters.is_empty()
-    }
-}
-
-impl Default for LoraManager {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// Summary info about a loaded adapter
-#[derive(Debug, Clone)]
-pub struct LoraAdapterInfo {
-    pub path: String,
-    pub name: String,
-    pub active: bool,
-    pub rank: usize,
-    pub alpha: f32,
-    pub scale: f32,
-    pub num_weights: usize,
 }
 
 #[cfg(test)]
@@ -404,107 +231,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_lora_weight_compute_delta() {
-        // rank=2, d_in=3, d_out=2
-        // A = [[1,0,0],[0,1,0]] (2x3)
-        // B = [[1,0],[0,1]] (2x2, identity)
-        // delta = B @ A = [[1,0,0],[0,1,0]] scaled by alpha/r
-        let lw = LoraWeight {
-            lora_a: vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
-            lora_b: vec![1.0, 0.0, 0.0, 1.0],
-            d_in: 3,
-            d_out: 2,
+    fn factor_matches_llama_cpp() {
+        let w = LoraWeight {
+            a: vec![0.0; 4],
+            b: vec![0.0; 4],
+            n_in: 2,
+            n_out: 2,
             rank: 2,
         };
-
-        let delta = lw.compute_delta(2.0, 1.0);
-        // factor = 2.0/2 * 1.0 = 1.0
-        assert_eq!(delta.len(), 6);
-        assert!((delta[0] - 1.0).abs() < 1e-6); // [0,0]
-        assert!((delta[1] - 0.0).abs() < 1e-6); // [0,1]
-        assert!((delta[2] - 0.0).abs() < 1e-6); // [0,2]
-        assert!((delta[3] - 0.0).abs() < 1e-6); // [1,0]
-        assert!((delta[4] - 1.0).abs() < 1e-6); // [1,1]
-        assert!((delta[5] - 0.0).abs() < 1e-6); // [1,2]
+        assert_eq!(w.factor(8.0, 0.5), 2.0);
+        // alpha 0 means "use the scale as is"
+        assert_eq!(w.factor(0.0, 0.5), 0.5);
     }
 
     #[test]
-    fn test_lora_weight_apply_to_weight() {
-        let lw = LoraWeight {
-            lora_a: vec![1.0, 0.0, 0.0, 1.0],
-            lora_b: vec![2.0, 0.0, 0.0, 3.0],
-            d_in: 2,
-            d_out: 2,
+    fn apply_adds_scaled_low_rank_product() {
+        // A = [[1, 0, 0], [0, 1, 0]] (rank 2, n_in 3); B = [[2, 0], [0, 3]]
+        let w = LoraWeight {
+            a: vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            b: vec![2.0, 0.0, 0.0, 3.0],
+            n_in: 3,
+            n_out: 2,
             rank: 2,
         };
-
-        // B @ A = [[2,0],[0,3]], factor = 4.0/2 * 0.5 = 1.0
-        let mut weight = vec![10.0, 20.0, 30.0, 40.0];
-        lw.apply_to_weight(&mut weight, 4.0, 0.5);
-        assert!((weight[0] - 12.0).abs() < 1e-6); // 10 + 2
-        assert!((weight[1] - 20.0).abs() < 1e-6); // 20 + 0
-        assert!((weight[2] - 30.0).abs() < 1e-6); // 30 + 0
-        assert!((weight[3] - 43.0).abs() < 1e-6); // 40 + 3
-    }
-
-    #[test]
-    fn test_lora_weight_scaling() {
-        let lw = LoraWeight {
-            lora_a: vec![1.0, 0.0, 0.0, 1.0],
-            lora_b: vec![1.0, 0.0, 0.0, 1.0],
-            d_in: 2,
-            d_out: 2,
-            rank: 2,
-        };
-
-        // alpha=8, r=2, scale=0.25 -> factor = (8/2)*0.25 = 1.0
-        let delta = lw.compute_delta(8.0, 0.25);
-        assert!((delta[0] - 1.0).abs() < 1e-6);
-        assert!((delta[3] - 1.0).abs() < 1e-6);
-
-        // alpha=2, r=2, scale=2.0 -> factor = (2/2)*2.0 = 2.0
-        let delta2 = lw.compute_delta(2.0, 2.0);
-        assert!((delta2[0] - 2.0).abs() < 1e-6);
-    }
-
-    #[test]
-    fn test_lora_manager_empty() {
-        let mgr = LoraManager::new();
-        assert!(mgr.is_empty());
-        assert_eq!(mgr.adapter_count(), 0);
-        assert_eq!(mgr.active_count(), 0);
-        assert!(!mgr.has_weight("blk.0.attn_q.weight"));
-    }
-
-    #[test]
-    fn test_lora_adapter_info() {
-        let info = LoraAdapterInfo {
-            path: "/tmp/adapter.gguf".to_string(),
-            name: "test_adapter".to_string(),
-            active: true,
-            rank: 16,
-            alpha: 32.0,
-            scale: 1.0,
-            num_weights: 42,
-        };
-        assert_eq!(info.rank, 16);
-        assert!((info.alpha - 32.0).abs() < 1e-6);
-        assert!(info.active);
-        assert_eq!(info.name, "test_adapter");
-    }
-
-    #[test]
-    fn test_lora_manager_hot_swap_api() {
-        // Test the hot-swap API surface without loading real GGUF files
-        let mgr = LoraManager::new();
-        assert!(mgr.is_empty());
-        assert_eq!(mgr.list().len(), 0);
-
-        // activate/deactivate should fail on non-existent adapters
-        let mut mgr = LoraManager::new();
-        assert!(mgr.activate("nonexistent").is_err());
-        assert!(mgr.deactivate("nonexistent").is_err());
-        assert!(mgr.remove_adapter("nonexistent").is_err());
-        assert!(mgr.set_scale("nonexistent", 0.5).is_err());
+        let x = [1.0, 2.0, 5.0, -1.0, 0.5, 7.0];
+        let mut out = [10.0, 20.0, 30.0, 40.0];
+        w.apply(0.5, &x, 2, &mut out);
+        // token 0: A x = [1, 2], B A x = [2, 6]; token 1: [-1, 0.5] → [-2, 1.5]
+        assert_eq!(out, [11.0, 23.0, 29.0, 40.75]);
     }
 }

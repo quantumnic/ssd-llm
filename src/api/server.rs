@@ -48,6 +48,9 @@ pub struct ServerConfig {
     pub port: u16,
     pub model_path: PathBuf,
     pub memory_budget: usize,
+    /// LoRA adapters applied to the model (all at `lora_scale`)
+    pub lora: Vec<PathBuf>,
+    pub lora_scale: f32,
 }
 
 struct State {
@@ -97,7 +100,17 @@ impl ApiServer {
     /// Start listening and handling requests
     pub fn run(&self) -> Result<()> {
         info!("Loading model: {}", self.config.model_path.display());
-        let engine = Engine::open(&self.config.model_path, self.config.memory_budget)?;
+        let adapters = self
+            .config
+            .lora
+            .iter()
+            .map(|p| crate::inference::lora::LoraAdapter::load(p, self.config.lora_scale))
+            .collect::<Result<Vec<_>>>()?;
+        let engine = Engine::open_with_lora(
+            &self.config.model_path,
+            self.config.memory_budget,
+            &adapters,
+        )?;
         let model_name = self
             .config
             .model_path

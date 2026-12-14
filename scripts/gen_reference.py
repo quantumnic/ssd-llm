@@ -6,6 +6,11 @@ for each prompt: the prompt token ids, the greedy continuation token ids and
 the top log-probabilities at every generated position.
 
 Usage: scripts/gen_reference.py MODEL.gguf OUT.json [--n 24] [--prompt-file F]
+       [--lora ADAPTER.gguf ...] [--lora-scale S]
+
+With --lora, llama-server applies the adapters (all at --lora-scale)
+through `--lora-scaled`. Use an F32 base and F32 adapter for exact
+comparisons.
 """
 import argparse
 import json
@@ -39,14 +44,22 @@ def main():
     ap.add_argument("--n", type=int, default=24)
     ap.add_argument("--port", type=int, default=18099)
     ap.add_argument("--prompts", nargs="*", default=PROMPTS)
+    ap.add_argument("--lora", action="append", default=[],
+                    help="LoRA adapter GGUF to apply (repeatable)")
+    ap.add_argument("--lora-scale", type=float, default=1.0,
+                    help="scale for every --lora adapter")
     args = ap.parse_args()
+
+    lora_args = []
+    if args.lora:
+        lora_args = ["--lora-scaled", ",".join(f"{p}:{args.lora_scale}" for p in args.lora)]
 
     proc = subprocess.Popen(
         ["llama-server", "-m", args.model, "--port", str(args.port), "-ngl", "0",
          "-c", "512", "--no-webui", "-np", "1",
          # Full-precision KV cache: the default (f16) adds ~1e-2 of noise to
          # log-probabilities, which would hide real discrepancies.
-         "-ctk", "f32", "-ctv", "f32", "-fa", "off"],
+         "-ctk", "f32", "-ctv", "f32", "-fa", "off"] + lora_args,
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
     try:

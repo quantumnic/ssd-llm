@@ -4,6 +4,26 @@
 
 ### Added
 
+- **Split GGUF models** (`llama-gguf-split` output, `name-00001-of-0000N.gguf`):
+  opening any part loads the whole model; each part is mapped separately and
+  layers that straddle two files are paged in and out per file. Missing parts,
+  inconsistent `split.no`/`split.count`, a wrong `split.tensors.count`, tensors
+  present twice and unrecognized file names are clear errors. Logits are
+  bit-identical to the unsplit file (tested on the checked-in model split in
+  three and on Qwen2.5-0.5B Q4_K_M split in eight, which also passes the
+  llama.cpp reference with worst error 0.00085).
+- **LoRA adapters** in llama.cpp's GGUF format: `--lora PATH` (repeatable)
+  and `--lora-scale` on `run`, `chat` and `serve`. The quantized weights stay
+  untouched; each adapted matrix adds `scale * alpha / rank * B (A x)` to its
+  product, as llama.cpp does at runtime. Adapters are validated like
+  llama.cpp (`general.type`, `adapter.type`, architecture, tensor pairs,
+  shapes) and refused when they target tensors the engine does not adapt
+  (e.g. `token_embd.weight`). Verified against `llama-server --lora-scaled`:
+  worst log-probability error 0.00010 on the checked-in model (one adapter,
+  and two adapters at scale 0.5) and 0.00066 on Qwen2.5-0.5B Q4_K_M; the
+  adapters change the greedy output in every case.
+  `scripts/make_lora_adapter.py` writes synthetic test adapters and
+  `scripts/gen_reference.py --lora` produces the references.
 - **More quantization formats** (`src/model/iq_quant.rs`): IQ1_S, IQ1_M,
   IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, TQ1_0, TQ2_0 and MXFP4. Each is
   checked against a fixture decoded by the reference Python implementation
