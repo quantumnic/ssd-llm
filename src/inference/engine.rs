@@ -4,8 +4,11 @@
 //! Design points:
 //!
 //! * Weights are never copied into f32 caches. A tensor is a byte range of the
-//!   mmap; each matrix row is dequantized into a small per-thread scratch
-//!   buffer right before its dot product. Resident memory is therefore the
+//!   mmap. For a single token, common quantized types are multiplied by fused
+//!   decode + dot kernels (`model::qdot`) that never write the row out as
+//!   f32; other types are dequantized row by row into a per-thread scratch
+//!   buffer. For several tokens, a small tile of rows is decoded and
+//!   multiplied with all tokens at once. Resident memory is therefore the
 //!   on-disk size of whatever pages the OS keeps, not 4-8x that.
 //! * One code path serves prefill and decode: `eval` takes any number of
 //!   tokens and walks the layers once ("layer-major"), so each layer's weights
@@ -18,7 +21,7 @@
 
 use crate::inference::tokenizer::Tokenizer;
 use crate::model::gguf::{GgmlType, GgufFile, TensorInfo};
-use crate::model::quant;
+use crate::model::{qdot, quant};
 use anyhow::{bail, Context, Result};
 use memmap2::Mmap;
 use rayon::prelude::*;
@@ -89,6 +92,23 @@ impl QMatrix {
         // Enough rows per task that scheduling overhead stays negligible.
         let rows_per_task = (32_768 / cols.max(1)).clamp(1, 256);
 
+        if t == 1 && qdot::supported(self.dtype) {
+            // Fused decode + dot: the row is never written out as f32.
+            let mut sums = Vec::with_capacity(cols / 32);
+            qdot::group_sums(x, &mut sums);
+            let rb = self.row_bytes;
+            out.par_chunks_mut(rows_per_task)
+                .enumerate()
+                .for_each(|(ci, chunk)| {
+                    let r0 = ci * rows_per_task;
+                    for (i, o) in chunk.iter_mut().enumerate() {
+                        let r = r0 + i;
+                        *o = qdot::dot_row(self.dtype, &data[r * rb..(r + 1) * rb], x, &sums);
+                    }
+                });
+            return;
+        }
+
         if t == 1 {
             out.par_chunks_mut(rows_per_task).enumerate().for_each_init(
                 || vec![0.0f32; cols],
@@ -104,22 +124,35 @@ impl QMatrix {
             return;
         }
 
-        // Row-major temp [rows][t], then transpose into [t][rows].
+        // Several tokens: decode a tile of rows to f32 once, multiply it with
+        // all tokens as a small matrix product (temp is [rows][t]), then
+        // transpose into [t][rows]. Runs on its own pool (see gemm_pool).
+        let tile = gemm_tile_rows(rows, cols);
         let mut tmp = vec![0.0f32; rows * t];
-        tmp.par_chunks_mut(rows_per_task * t)
-            .enumerate()
-            .for_each_init(
-                || vec![0.0f32; cols],
-                |scratch, (ci, chunk)| {
-                    let r0 = ci * rows_per_task;
-                    for (i, o) in chunk.chunks_exact_mut(t).enumerate() {
-                        let w = self.row_f32(data, f32_rows, r0 + i, scratch);
-                        for (ti, ot) in o.iter_mut().enumerate() {
-                            *ot = dot(w, &x[ti * cols..(ti + 1) * cols]);
+        qdot::gemm_pool().install(|| {
+            tmp.par_chunks_mut(tile * t).enumerate().for_each_init(
+                Vec::new,
+                |wbuf: &mut Vec<f32>, (ci, chunk)| {
+                    let r0 = ci * tile;
+                    let n = chunk.len() / t;
+                    let w: &[f32] = match f32_rows {
+                        Some(f) => &f[r0 * cols..(r0 + n) * cols],
+                        None => {
+                            wbuf.resize(n * cols, 0.0);
+                            for (i, wr) in wbuf.chunks_exact_mut(cols).enumerate() {
+                                let r = r0 + i;
+                                let b = &data[r * self.row_bytes..(r + 1) * self.row_bytes];
+                                // Types were validated when the model was opened.
+                                quant::dequantize(self.dtype, b, wr)
+                                    .expect("validated tensor type");
+                            }
+                            wbuf
                         }
-                    }
+                    };
+                    qdot::gemm_nt(n, t, cols, w, x, chunk, t);
                 },
-            );
+            )
+        });
         out.par_chunks_mut(rows).enumerate().for_each(|(ti, o)| {
             for (r, v) in o.iter_mut().enumerate() {
                 *v = tmp[r * t + ti];
@@ -153,6 +186,14 @@ impl QMatrix {
         }
         quant::dequantize(self.dtype, self.row(map, r), out)
     }
+}
+
+/// Rows per task when several tokens share each decoded row: about 1 MB of
+/// decoded f32 per tile. Measured on an M3 Max with Accelerate (128 prompt
+/// tokens, 12 threads), this beat both smaller tiles and fewer, larger
+/// matrix products: about 2.3 TFLOPS for an 8192x2048 matrix.
+fn gemm_tile_rows(rows: usize, cols: usize) -> usize {
+    (262_144 / cols.max(1)).clamp(8, rows.max(8))
 }
 
 /// View F32 tensor data as `&[f32]` when the platform and alignment allow it.

@@ -14,9 +14,12 @@ quantization format, the token probabilities match the reference to within
 
 ## What to expect
 
-- **Models that fit in RAM** run on the CPU at roughly a third of llama.cpp's
-  CPU speed today (measured numbers in [BENCHMARKS.md](BENCHMARKS.md)). If your
-  model fits in memory and you only want speed, llama.cpp is faster.
+- **Models that fit in RAM** run on the CPU. On macOS, prompt processing is
+  faster than llama.cpp's CPU backend (it uses Apple's Accelerate
+  framework); token-by-token generation is still slower than llama.cpp's,
+  roughly half its CPU speed or less (measured numbers in
+  [BENCHMARKS.md](BENCHMARKS.md)). If your model fits in memory and you only
+  want generation speed, llama.cpp is faster.
 - **Models that do not fit in RAM** still run. Speed is then bounded by how
   fast the SSD can deliver the streamed layers: a dense model reads its
   streamed weights once per generated token, so a 40 GB model on a 16 GB Mac
@@ -168,8 +171,12 @@ accuracy for speed, and comparing against those would hide real errors.
 
 ## How it works
 
-1. The GGUF file is memory-mapped. Weights stay in their quantized form; each
-   matrix row is decoded into a small per-thread buffer just before it is used.
+1. The GGUF file is memory-mapped. Weights stay in their quantized form. When
+   generating one token, NEON kernels multiply the common formats (Q4_0, Q5_0,
+   Q8_0, Q4_K, Q5_K, Q6_K) without decoding rows to memory; other formats
+   decode each row into a small per-thread buffer just before use. A prompt
+   decodes small tiles of rows and multiplies each tile with all prompt
+   tokens at once (Accelerate `cblas_sgemm` on macOS).
 2. Layers are pinned in RAM from the first one onward until the memory budget
    is used up. The rest are streamed: the OS is asked to read a layer ahead of
    time and to drop it again once it has been applied.
