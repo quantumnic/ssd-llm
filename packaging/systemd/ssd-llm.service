@@ -1,0 +1,25 @@
+# User unit for `ssd-llm serve`. See the README section "Run as a service".
+#
+#   mkdir -p ~/.config/systemd/user
+#   cp packaging/systemd/ssd-llm.service ~/.config/systemd/user/
+#   $EDITOR ~/.config/systemd/user/ssd-llm.service      # set the model path
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now ssd-llm.service
+#   journalctl --user -u ssd-llm -f
+#
+# To keep it running after logout: loginctl enable-linger $USER
+[Unit]
+Description=ssd-llm API server (Ollama/OpenAI compatible)
+After=network.target
+
+[Service]
+Type=simple
+# %h expands to the user's home directory. Adjust if ssd-llm lives elsewhere
+# (for example /usr/local/bin/ssd-llm).
+ExecStart=%h/.cargo/bin/ssd-llm serve %h/models/model.gguf --port 11434
+Restart=on-failure
+RestartSec=5
+# Logs go to the journal (journalctl --user -u ssd-llm).
+
+[Install]
+WantedBy=default.target

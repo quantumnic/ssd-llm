@@ -56,6 +56,15 @@ pub struct InferenceConfig {
     pub adaptive_pin: usize,
 }
 
+/// Effective settings for `ssd-llm serve` after merging flags and config file.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ServeSettings {
+    pub model: PathBuf,
+    pub memory_budget: String,
+    pub host: String,
+    pub port: u16,
+}
+
 #[derive(Debug, Clone)]
 pub struct PathsConfig {
     pub model_dir: PathBuf,
@@ -230,6 +239,28 @@ impl Config {
         Ok(config)
     }
 
+    /// Resolve the settings `serve` runs with: a command-line value wins over
+    /// the config file, which wins over the built-in default.
+    pub fn resolve_serve(
+        &self,
+        model: Option<PathBuf>,
+        memory_budget: Option<String>,
+        host: Option<String>,
+        port: Option<u16>,
+    ) -> Result<ServeSettings> {
+        let model = model.or_else(|| self.model.path.clone()).ok_or_else(|| {
+            anyhow::anyhow!(
+                "no model given: pass a GGUF path or set `path` under [model] in ssd-llm.toml"
+            )
+        })?;
+        Ok(ServeSettings {
+            model,
+            memory_budget: memory_budget.unwrap_or_else(|| self.model.memory_budget.clone()),
+            host: host.unwrap_or_else(|| self.server.host.clone()),
+            port: port.unwrap_or(self.server.port),
+        })
+    }
+
     /// Generate a default config file content
     pub fn default_toml() -> String {
         r#"# ssd-llm configuration file
@@ -242,7 +273,6 @@ memory_budget = "8G"
 [server]
 host = "127.0.0.1"
 port = 11434
-max_batch = 4
 
 [inference]
 temperature = 0.7
@@ -252,12 +282,7 @@ max_tokens = 128
 draft_ahead = 5
 adaptive_draft = false
 prompt_cache = false
-tensor_parallel = 0
-sliding_window = 0
-sink_tokens = 4
 flash_attention = false
-mmap_kv = false
-kv_quantize = false
 swap_quantize = false
 tfs_z = 0.0
 mirostat = 0
@@ -443,6 +468,70 @@ port = 8080
             config.inference.adaptive_pin,
             defaults.inference.adaptive_pin
         );
+    }
+
+    #[test]
+    fn test_resolve_serve_from_config() {
+        let config = Config::parse_toml(
+            "[model]\npath = \"/m/a.gguf\"\nmemory_budget = \"4G\"\n[server]\nhost = \"0.0.0.0\"\nport = 9000",
+        )
+        .unwrap();
+        let s = config.resolve_serve(None, None, None, None).unwrap();
+        assert_eq!(
+            s,
+            ServeSettings {
+                model: PathBuf::from("/m/a.gguf"),
+                memory_budget: "4G".into(),
+                host: "0.0.0.0".into(),
+                port: 9000,
+            }
+        );
+    }
+
+    #[test]
+    fn test_resolve_serve_cli_overrides_config() {
+        let config =
+            Config::parse_toml("[model]\npath = \"/m/a.gguf\"\n[server]\nport = 9000").unwrap();
+        let s = config
+            .resolve_serve(
+                Some(PathBuf::from("/m/b.gguf")),
+                Some("2G".into()),
+                Some("localhost".into()),
+                Some(1234),
+            )
+            .unwrap();
+        assert_eq!(s.model, PathBuf::from("/m/b.gguf"));
+        assert_eq!(s.memory_budget, "2G");
+        assert_eq!(s.host, "localhost");
+        assert_eq!(s.port, 1234);
+    }
+
+    #[test]
+    fn test_resolve_serve_defaults_and_missing_model() {
+        let config = Config::default();
+        let err = config.resolve_serve(None, None, None, None).unwrap_err();
+        assert!(err.to_string().contains("no model given"));
+        let s = config
+            .resolve_serve(Some(PathBuf::from("m.gguf")), None, None, None)
+            .unwrap();
+        assert_eq!(s.memory_budget, "8G");
+        assert_eq!(s.host, "127.0.0.1");
+        assert_eq!(s.port, 11434);
+    }
+
+    #[test]
+    fn test_default_toml_omits_unconnected_keys() {
+        let toml = Config::default_toml();
+        for key in [
+            "max_batch",
+            "tensor_parallel",
+            "sliding_window",
+            "sink_tokens",
+            "mmap_kv",
+            "kv_quantize",
+        ] {
+            assert!(!toml.contains(key), "{key} should not be in the template");
+        }
     }
 
     #[test]

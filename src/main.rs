@@ -110,20 +110,21 @@ enum Commands {
     },
     /// Start the Ollama- and OpenAI-compatible API server
     Serve {
-        /// Path to GGUF model file
-        model: PathBuf,
+        /// Path to GGUF model file (default: `path` under [model] in ssd-llm.toml)
+        model: Option<PathBuf>,
 
         /// RAM to spend on model weights, e.g. "8G", "512M"; layers beyond it are streamed from SSD
-        #[arg(long, default_value = "8G")]
-        memory_budget: String,
+        /// (default: ssd-llm.toml, else 8G)
+        #[arg(long)]
+        memory_budget: Option<String>,
 
-        /// Host to bind to
-        #[arg(long, default_value = "127.0.0.1")]
-        host: String,
+        /// Host to bind to (default: ssd-llm.toml, else 127.0.0.1)
+        #[arg(long)]
+        host: Option<String>,
 
-        /// Port to listen on
-        #[arg(long, default_value_t = 11434)]
-        port: u16,
+        /// Port to listen on (default: ssd-llm.toml, else 11434)
+        #[arg(long)]
+        port: Option<u16>,
     },
     /// Download a GGUF model from Hugging Face
     Pull {
@@ -507,11 +508,13 @@ fn main() -> Result<()> {
             host,
             port,
         } => {
-            let budget = parse_memory_budget(&memory_budget)?;
+            let settings =
+                config::Config::load()?.resolve_serve(model, memory_budget, host, port)?;
+            let budget = parse_memory_budget(&settings.memory_budget)?;
             let server = api::server::ApiServer::new(api::server::ServerConfig {
-                host,
-                port,
-                model_path: model,
+                host: settings.host,
+                port: settings.port,
+                model_path: settings.model,
                 memory_budget: budget,
             });
             server.run()?;

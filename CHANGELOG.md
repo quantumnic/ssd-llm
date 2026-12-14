@@ -1,5 +1,32 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **Release workflow** (`.github/workflows/release.yml`): on a `v*` tag it
+  checks the tag against the `Cargo.toml` version, builds release binaries for
+  `aarch64-apple-darwin`, `x86_64-unknown-linux-gnu` and
+  `aarch64-unknown-linux-gnu`, packages them as
+  `ssd-llm-<version>-<target>.tar.gz` with README and LICENSE, writes SHA-256
+  files and attaches everything to a GitHub Release. macOS binaries are not
+  signed or notarized.
+- **Packaging** (`packaging/`): a Homebrew formula (source build, with a
+  `service` block; `sha256` is a placeholder until the first release), a
+  launchd user LaunchAgent and a systemd user unit for running `ssd-llm serve`
+  in the background.
+- README: Install and "Run as a service" sections, config file documentation.
+
+### Changed
+
+- `ssd-llm serve` takes its model path, host, port and memory budget from
+  `ssd-llm.toml` when they are not given on the command line, so the model
+  argument is now optional. Flags override the file; defaults are unchanged.
+- `ssd-llm config --init` no longer writes keys for features that are not
+  connected to inference: `server.max_batch`, `inference.tensor_parallel`,
+  `sliding_window`, `sink_tokens`, `mmap_kv` and `kv_quantize`. Files that still
+  contain them parse as before.
+
 ## v2.0.0 — Inference engine rewritten and verified against llama.cpp (2026-12-13)
 
 ### Changed

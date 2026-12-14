@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- User LaunchAgent for `ssd-llm serve`. See packaging/launchd/README.md.
+     launchd does not expand ~ or $HOME: replace YOUR_USER (and the binary and
+     model paths) before installing. -->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.ssd-llm.server</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Users/YOUR_USER/.cargo/bin/ssd-llm</string>
+        <string>serve</string>
+        <string>/Users/YOUR_USER/models/model.gguf</string>
+        <string>--port</string>
+        <string>11434</string>
+    </array>
+
+    <key>RunAtLoad</key>
+    <true/>
+
+    <!-- Restart after a crash or non-zero exit, but not after a clean exit. -->
+    <key>KeepAlive</key>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
+    <key>ThrottleInterval</key>
+    <integer>10</integer>
+
+    <key>StandardOutPath</key>
+    <string>/Users/YOUR_USER/Library/Logs/ssd-llm.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Users/YOUR_USER/Library/Logs/ssd-llm.log</string>
+</dict>
+</plist>
