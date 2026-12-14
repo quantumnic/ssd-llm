@@ -4,6 +4,12 @@
 
 ### Added
 
+- **More quantization formats** (`src/model/iq_quant.rs`): IQ1_S, IQ1_M,
+  IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, TQ1_0, TQ2_0 and MXFP4. Each is
+  checked against a fixture decoded by the reference Python implementation
+  and end to end against llama.cpp (worst log-probability error 0.0011).
+  The lookup tables in `src/model/iq_tables.rs` are generated from the `gguf`
+  Python package by `scripts/gen_quant_fixtures.py` (MIT, from ggml).
 - **Release workflow** (`.github/workflows/release.yml`): on a `v*` tag it
   checks the tag against the `Cargo.toml` version, builds release binaries for
   `aarch64-apple-darwin`, `x86_64-unknown-linux-gnu` and

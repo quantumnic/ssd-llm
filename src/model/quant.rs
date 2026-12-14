@@ -8,6 +8,7 @@
 //! versions of this crate did) makes a model produce garbage with no signal.
 
 use crate::model::gguf::GgmlType;
+use crate::model::iq_quant as iq;
 use anyhow::{bail, Result};
 
 /// Non-linear 4-bit codebook used by IQ4_NL and IQ4_XS.
@@ -44,6 +45,16 @@ pub fn is_supported(dtype: GgmlType) -> bool {
             | GgmlType::Q6K
             | GgmlType::IQ4NL
             | GgmlType::IQ4XS
+            | GgmlType::IQ1S
+            | GgmlType::IQ1M
+            | GgmlType::IQ2XXS
+            | GgmlType::IQ2XS
+            | GgmlType::IQ2S
+            | GgmlType::IQ3XXS
+            | GgmlType::IQ3S
+            | GgmlType::TQ1_0
+            | GgmlType::TQ2_0
+            | GgmlType::MXFP4
     )
 }
 
@@ -135,9 +146,20 @@ pub fn dequantize(dtype: GgmlType, data: &[u8], out: &mut [f32]) -> Result<()> {
         GgmlType::Q6K => dq_q6_k(data, out),
         GgmlType::IQ4NL => dq_iq4_nl(data, out),
         GgmlType::IQ4XS => dq_iq4_xs(data, out),
+        GgmlType::IQ2XXS => iq::dq_iq2_xxs(data, out),
+        GgmlType::IQ2XS => iq::dq_iq2_xs(data, out),
+        GgmlType::IQ2S => iq::dq_iq2_s(data, out),
+        GgmlType::IQ3XXS => iq::dq_iq3_xxs(data, out),
+        GgmlType::IQ3S => iq::dq_iq3_s(data, out),
+        GgmlType::IQ1S => iq::dq_iq1_s(data, out),
+        GgmlType::IQ1M => iq::dq_iq1_m(data, out),
+        GgmlType::TQ1_0 => iq::dq_tq1_0(data, out),
+        GgmlType::TQ2_0 => iq::dq_tq2_0(data, out),
+        GgmlType::MXFP4 => iq::dq_mxfp4(data, out),
         other => bail!(
             "quantization type {:?} is not supported yet (supported: F32, F16, BF16, \
-             Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS)",
+             Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, \
+             IQ3_XXS, IQ3_S, TQ1_0, TQ2_0, MXFP4)",
             other
         ),
     }
@@ -438,7 +460,7 @@ mod tests {
     fn unsupported_type_is_an_error_not_zeros() {
         let mut out = vec![1.0f32; 256];
         let data = vec![0u8; 4096];
-        assert!(dequantize(GgmlType::IQ2XXS, &data, &mut out).is_err());
+        assert!(dequantize(GgmlType::Q8K, &data, &mut out).is_err());
         assert!(dequantize(GgmlType::Unknown(99), &data, &mut out).is_err());
     }
 
@@ -523,4 +545,14 @@ mod tests {
     fixture_test!(fixture_q6_k, GgmlType::Q6K, "Q6_K");
     fixture_test!(fixture_iq4_nl, GgmlType::IQ4NL, "IQ4_NL");
     fixture_test!(fixture_iq4_xs, GgmlType::IQ4XS, "IQ4_XS");
+    fixture_test!(fixture_iq1_s, GgmlType::IQ1S, "IQ1_S");
+    fixture_test!(fixture_iq1_m, GgmlType::IQ1M, "IQ1_M");
+    fixture_test!(fixture_iq2_xxs, GgmlType::IQ2XXS, "IQ2_XXS");
+    fixture_test!(fixture_iq2_xs, GgmlType::IQ2XS, "IQ2_XS");
+    fixture_test!(fixture_iq2_s, GgmlType::IQ2S, "IQ2_S");
+    fixture_test!(fixture_iq3_xxs, GgmlType::IQ3XXS, "IQ3_XXS");
+    fixture_test!(fixture_iq3_s, GgmlType::IQ3S, "IQ3_S");
+    fixture_test!(fixture_tq1_0, GgmlType::TQ1_0, "TQ1_0");
+    fixture_test!(fixture_tq2_0, GgmlType::TQ2_0, "TQ2_0");
+    fixture_test!(fixture_mxfp4, GgmlType::MXFP4, "MXFP4");
 }

@@ -10,7 +10,7 @@ APIs, so existing clients work against it.
 
 Its output is checked against llama.cpp: for every supported architecture and
 quantization format, the token probabilities match the reference to within
-0.001 in log-probability (see [Correctness](#correctness)).
+0.002 in log-probability (see [Correctness](#correctness)).
 
 ## What to expect
 
@@ -205,12 +205,12 @@ network is trusted.
 | | |
 |---|---|
 | **Architectures** | `llama` (Llama 2/3, TinyLlama, SmolLM, Mistral-style), `qwen2`, `qwen3` |
-| **Quantization** | F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q8_1, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS |
+| **Quantization** | F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q8_1, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS, TQ1_0, TQ2_0, MXFP4 |
 | **Tokenizers** | SentencePiece and byte-level BPE (GPT-2, Llama 3, Qwen, SmolLM pre-tokenizers) |
 
 Anything else is refused with an error message when the model is opened.
 ssd-llm never runs a model it cannot evaluate exactly: unsupported
-architectures, quantization formats (IQ1/IQ2/IQ3, TQ, MXFP4), mixture-of-experts
+architectures, quantization formats (e.g. NVFP4), mixture-of-experts
 models, split GGUF files and files containing tensors the engine does not
 apply all fail up front instead of producing wrong text.
 
@@ -234,7 +234,7 @@ SSD_LLM_TEST_MODELS=refs cargo test --release --test reference
 
 This has been run for Llama 3.2 1B, TinyLlama 1.1B, SmolLM2 135M, Qwen2.5
 0.5B, Qwen3 0.6B and the tinyllamas story models, covering every quantization
-format listed above. The largest difference seen was 0.0009 in log-probability.
+format listed above. The largest difference seen was 0.0011 in log-probability.
 
 The reference is produced from an F32 copy of each model with llama.cpp's
 flash attention off and an F32 KV cache. llama.cpp's defaults trade a little
