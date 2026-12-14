@@ -5,10 +5,13 @@
 //! from the tinyllamas collection) and its reference output are committed, so
 //! this runs everywhere. To check real models too, point `SSD_LLM_TEST_MODELS`
 //! at a directory of `NAME.gguf` + `NAME.ref.json` pairs produced by
-//! `scripts/gen_reference.py`.
+//! `scripts/gen_reference.py`. A `NAME.lora.gguf` next to `NAME.gguf` is
+//! applied as a LoRA adapter (scale 1), for references generated with
+//! `gen_reference.py --lora`.
 
 use serde::Deserialize;
 use ssd_llm::inference::engine::{Engine, Output};
+use ssd_llm::inference::lora::LoraAdapter;
 use std::path::{Path, PathBuf};
 
 #[derive(Deserialize)]
@@ -46,10 +49,28 @@ fn argmax(v: &[f32]) -> u32 {
 /// Check one model against its reference. `tol` is the allowed absolute error
 /// in log-probability of the reference's top tokens.
 fn check_model(model: &Path, reference: &Path, tol: f64) -> Result<(), String> {
-    let name = model.file_name().unwrap().to_string_lossy().into_owned();
+    check_model_lora(model, &[], 1.0, reference, tol)
+}
+
+/// `check_model` with LoRA adapters applied at `scale`.
+fn check_model_lora(
+    model: &Path,
+    loras: &[PathBuf],
+    scale: f32,
+    reference: &Path,
+    tol: f64,
+) -> Result<(), String> {
+    let mut name = model.file_name().unwrap().to_string_lossy().into_owned();
+    for l in loras {
+        name += &format!(" + {}", l.file_name().unwrap().to_string_lossy());
+    }
     let refs: Reference =
         serde_json::from_str(&std::fs::read_to_string(reference).unwrap()).unwrap();
-    let engine = Engine::open(model, usize::MAX)
+    let adapters: Vec<LoraAdapter> = loras
+        .iter()
+        .map(|l| LoraAdapter::load(l, scale).unwrap())
+        .collect();
+    let engine = Engine::open_with_lora(model, usize::MAX, &adapters)
         .unwrap_or_else(|e| panic!("{}: cannot open: {:#}", name, e));
     let n_vocab = engine.params().n_vocab;
     let mut worst = 0.0f64;
@@ -175,6 +196,133 @@ fn stories260k_matches_llama_cpp() {
     .unwrap();
 }
 
+/// LoRA adapters must change the output exactly as llama.cpp's
+/// `--lora-scaled` does. Adapter `a` (all attention/FFN matrices and the
+/// output head, mixed ranks, alpha 12) and `b` (alpha 0, a few FFN matrices)
+/// come from `scripts/make_lora_adapter.py`.
+#[test]
+fn stories260k_lora_matches_llama_cpp() {
+    let dir = fixtures();
+    check_model_lora(
+        &dir.join("stories260K.gguf"),
+        &[dir.join("stories260K-lora-a.gguf")],
+        1.0,
+        &dir.join("stories260K-lora-a.ref.json"),
+        1e-3,
+    )
+    .unwrap();
+}
+
+#[test]
+fn stories260k_two_scaled_loras_match_llama_cpp() {
+    let dir = fixtures();
+    check_model_lora(
+        &dir.join("stories260K.gguf"),
+        &[
+            dir.join("stories260K-lora-a.gguf"),
+            dir.join("stories260K-lora-b.gguf"),
+        ],
+        0.5,
+        &dir.join("stories260K-lora-ab.ref.json"),
+        1e-3,
+    )
+    .unwrap();
+}
+
+/// Guards against both sides silently ignoring the adapter.
+#[test]
+fn lora_changes_the_output() {
+    let dir = fixtures();
+    let model = dir.join("stories260K.gguf");
+    let base = Engine::open(&model, usize::MAX).unwrap();
+    let adapter = LoraAdapter::load(&dir.join("stories260K-lora-a.gguf"), 1.0).unwrap();
+    let lora = Engine::open_with_lora(&model, usize::MAX, &[adapter]).unwrap();
+    let tokens = base.tokenizer().encode("Once upon a time");
+    let a = base
+        .eval(&mut base.new_session(), &tokens, Output::LastLogits)
+        .unwrap();
+    let b = lora
+        .eval(&mut lora.new_session(), &tokens, Output::LastLogits)
+        .unwrap();
+    let diff = a
+        .iter()
+        .zip(b.iter())
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0f32, f32::max);
+    assert!(diff > 0.5, "adapter barely changes the logits ({})", diff);
+
+    // In the two-adapter reference, adapter b (alpha 0) must matter on its
+    // own, or matching it would not test b at all.
+    let load_at = |f: &str| LoraAdapter::load(&dir.join(f), 0.5).unwrap();
+    let only_a =
+        Engine::open_with_lora(&model, usize::MAX, &[load_at("stories260K-lora-a.gguf")]).unwrap();
+    let both = Engine::open_with_lora(
+        &model,
+        usize::MAX,
+        &[
+            load_at("stories260K-lora-a.gguf"),
+            load_at("stories260K-lora-b.gguf"),
+        ],
+    )
+    .unwrap();
+    let la = only_a
+        .eval(&mut only_a.new_session(), &tokens, Output::AllLogits)
+        .unwrap();
+    let lb = both
+        .eval(&mut both.new_session(), &tokens, Output::AllLogits)
+        .unwrap();
+    let n_vocab = base.params().n_vocab;
+    let mut diff_b = 0.0f64;
+    for (ca, cb) in la.chunks(n_vocab).zip(lb.chunks(n_vocab)) {
+        for (x, y) in log_softmax(ca).iter().zip(log_softmax(cb).iter()) {
+            diff_b = diff_b.max((x - y).abs());
+        }
+    }
+    assert!(diff_b > 0.05, "adapter b barely matters ({})", diff_b);
+
+    // The llama.cpp references with and without the adapter differ too.
+    let load = |f: &str| -> Reference {
+        serde_json::from_str(&std::fs::read_to_string(dir.join(f)).unwrap()).unwrap()
+    };
+    let (r0, r1) = (
+        load("stories260K.ref.json"),
+        load("stories260K-lora-a.ref.json"),
+    );
+    assert!(r0
+        .cases
+        .iter()
+        .zip(r1.cases.iter())
+        .any(|(x, y)| x.generated_tokens != y.generated_tokens));
+}
+
+#[test]
+fn invalid_lora_adapters_are_refused() {
+    let dir = fixtures();
+    // A model is not an adapter.
+    let e = LoraAdapter::load(&dir.join("stories260K.gguf"), 1.0)
+        .err()
+        .expect("model accepted as adapter");
+    assert!(format!("{:#}", e).contains("general.type"), "{:#}", e);
+
+    // Adapters that do not fit the base model.
+    let model = dir.join("stories260K.gguf");
+    for (file, msg) in [
+        ("bad-lora-shape.gguf", "has incorrect shape"),
+        ("bad-lora-missing.gguf", "does not exist in the base model"),
+        ("bad-lora-embd.gguf", "token_embd.weight are not supported"),
+        (
+            "bad-lora-arch.gguf",
+            "is for architecture 'qwen2', the model is 'llama'",
+        ),
+    ] {
+        let adapter = LoraAdapter::load(&dir.join(file), 1.0).unwrap();
+        let e = Engine::open_with_lora(&model, usize::MAX, &[adapter])
+            .err()
+            .unwrap_or_else(|| panic!("{} accepted", file));
+        assert!(format!("{:#}", e).contains(msg), "{}: {:#}", file, e);
+    }
+}
+
 #[test]
 fn session_prefix_can_be_truncated_and_reused() {
     let engine = Engine::open(&fixtures().join("stories260K.gguf"), usize::MAX).unwrap();
@@ -258,8 +406,10 @@ fn local_models_match_llama_cpp() {
         // bits when multiplying by quantized weights, so its output on the
         // quantized file itself is off by up to ~0.4 in log-probability.
         let tol = 5e-3;
+        let lora = model.with_extension("lora.gguf");
+        let loras: Vec<PathBuf> = if lora.exists() { vec![lora] } else { vec![] };
         // Keep going after a failure so one run reports every model.
-        match std::panic::catch_unwind(|| check_model(&model, &reference, tol)) {
+        match std::panic::catch_unwind(|| check_model_lora(&model, &loras, 1.0, &reference, tol)) {
             Ok(Ok(())) => {}
             Ok(Err(e)) => failures.push(e),
             Err(_) => failures.push(format!("{}: assertion failed (see above)", model.display())),

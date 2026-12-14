@@ -16,6 +16,7 @@
 //!
 //! Output is verified against llama.cpp in `tests/reference.rs`.
 
+use crate::inference::lora::{LoraAdapter, LoraWeight};
 use crate::inference::tokenizer::Tokenizer;
 use crate::model::gguf::{GgmlType, GgufFile, TensorInfo};
 use crate::model::quant;
@@ -25,6 +26,7 @@ use rayon::prelude::*;
 use std::collections::HashSet;
 use std::fs::File;
 use std::path::Path;
+use std::sync::Arc;
 use tracing::{debug, info};
 
 /// How rotary position embeddings pair up the elements of a head.
@@ -68,6 +70,8 @@ struct QMatrix {
     rows: usize,
     cols: usize,
     row_bytes: usize,
+    /// LoRA terms `(weight, factor)` added to every product with this matrix
+    lora: Vec<(Arc<LoraWeight>, f32)>,
 }
 
 impl QMatrix {
@@ -361,6 +365,16 @@ impl Engine {
     /// Open a model. `memory_budget` (bytes) decides how many layers stay
     /// resident; the rest are streamed from SSD on every pass.
     pub fn open(path: &Path, memory_budget: usize) -> Result<Self> {
+        Self::open_with_lora(path, memory_budget, &[])
+    }
+
+    /// Open a model with LoRA adapters applied (llama.cpp semantics: each
+    /// adapted matrix computes `W x + scale * alpha / rank * B (A x)`).
+    pub fn open_with_lora(
+        path: &Path,
+        memory_budget: usize,
+        adapters: &[LoraAdapter],
+    ) -> Result<Self> {
         init_thread_pool();
         let gguf = GgufFile::open(path)?;
         let mut mmaps = Vec::with_capacity(gguf.shards.len());
@@ -376,12 +390,29 @@ impl Engine {
             }
             mmaps.push(mmap);
         }
-        Self::from_parts(gguf, mmaps, memory_budget)
+        Self::from_parts(gguf, mmaps, memory_budget, adapters)
             .with_context(|| format!("Cannot run model {}", path.display()))
     }
 
-    fn from_parts(gguf: GgufFile, mmaps: Vec<Mmap>, memory_budget: usize) -> Result<Self> {
+    fn from_parts(
+        gguf: GgufFile,
+        mmaps: Vec<Mmap>,
+        memory_budget: usize,
+        adapters: &[LoraAdapter],
+    ) -> Result<Self> {
         let arch = gguf.architecture().to_string();
+        for a in adapters {
+            if a.arch != arch {
+                bail!(
+                    "LoRA adapter {} is for architecture '{}', the model is '{}'",
+                    a.path.display(),
+                    a.arch,
+                    arch
+                );
+            }
+        }
+        // (adapter, base tensor) pairs attached so far
+        let mut lora_used: HashSet<(usize, &str)> = HashSet::new();
         let rope_kind = match arch.as_str() {
             "llama" => RopeKind::Norm,
             "qwen2" | "qwen3" => RopeKind::Neox,
@@ -449,7 +480,9 @@ impl Engine {
                     .ok_or_else(|| anyhow::anyhow!("missing tensor '{}'", name))?;
                 used.insert(t.name.as_str());
                 let (map, data_offset) = loc(t);
-                make_matrix(t, data_offset, map.len(), rows, cols)
+                let mut m = make_matrix(t, data_offset, map.len(), rows, cols)?;
+                attach_lora(&mut m, &t.name, adapters, &mut lora_used)?;
+                Ok(m)
             };
 
         let token_embd = matrix("token_embd.weight", None, Some(n_embd))?;
@@ -553,6 +586,28 @@ impl Engine {
             }
             None => Vec::new(),
         };
+
+        // Every adapter matrix must have found its base matrix.
+        for (ai, a) in adapters.iter().enumerate() {
+            for name in a.weights.keys() {
+                if !lora_used.contains(&(ai, name.as_str())) {
+                    if gguf.find_tensor(name).is_some() {
+                        bail!(
+                            "LoRA adapter {} modifies '{}', which this engine does not \
+                             apply adapters to",
+                            a.path.display(),
+                            name
+                        );
+                    }
+                    bail!(
+                        "LoRA tensor '{}' of {} does not exist in the base model \
+                         (wrong base model?)",
+                        name,
+                        a.path.display()
+                    );
+                }
+            }
+        }
 
         // Refuse to run when the file has tensors this engine does not apply:
         // ignoring them would produce plausible-looking but wrong output.
@@ -683,6 +738,9 @@ impl Engine {
     /// the forward pass goes through here.
     fn mm(&self, m: &QMatrix, x: &[f32], t: usize, out: &mut [f32]) {
         m.matmul(self.map_of(m), x, t, out);
+        for (w, factor) in &m.lora {
+            w.apply(*factor, x, t, out);
+        }
     }
 
     pub fn new_session(&self) -> Session {
@@ -1067,7 +1125,45 @@ fn make_matrix(
         rows: r,
         cols: c,
         row_bytes,
+        lora: Vec::new(),
     })
+}
+
+/// Attach the LoRA terms of every adapter that targets `name` to `m`,
+/// checking shapes like llama.cpp does.
+fn attach_lora<'a>(
+    m: &mut QMatrix,
+    name: &'a str,
+    adapters: &[LoraAdapter],
+    used: &mut HashSet<(usize, &'a str)>,
+) -> Result<()> {
+    for (ai, a) in adapters.iter().enumerate() {
+        let Some(w) = a.weights.get(name) else {
+            continue;
+        };
+        if name == "token_embd.weight" {
+            // llama.cpp applies embedding adapters through a separate lookup
+            // path with a transposed layout; not implemented here.
+            bail!(
+                "LoRA adapter {}: adapters for token_embd.weight are not supported",
+                a.path.display()
+            );
+        }
+        if w.n_in != m.cols || w.n_out != m.rows {
+            bail!(
+                "LoRA adapter {}: tensor '{}' has incorrect shape (adapter {}x{}, model {}x{})",
+                a.path.display(),
+                name,
+                w.n_out,
+                w.n_in,
+                m.rows,
+                m.cols
+            );
+        }
+        m.lora.push((w.clone(), w.factor(a.alpha, a.scale)));
+        used.insert((ai, name));
+    }
+    Ok(())
 }
 
 fn read_vector(t: &TensorInfo, map: &[u8], data_offset: usize, len: usize) -> Result<Vec<f32>> {

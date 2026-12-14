@@ -12,6 +12,18 @@
   bit-identical to the unsplit file (tested on the checked-in model split in
   three and on Qwen2.5-0.5B Q4_K_M split in eight, which also passes the
   llama.cpp reference with worst error 0.00085).
+- **LoRA adapters** in llama.cpp's GGUF format: `--lora PATH` (repeatable)
+  and `--lora-scale` on `run`, `chat` and `serve`. The quantized weights stay
+  untouched; each adapted matrix adds `scale * alpha / rank * B (A x)` to its
+  product, as llama.cpp does at runtime. Adapters are validated like
+  llama.cpp (`general.type`, `adapter.type`, architecture, tensor pairs,
+  shapes) and refused when they target tensors the engine does not adapt
+  (e.g. `token_embd.weight`). Verified against `llama-server --lora-scaled`:
+  worst log-probability error 0.00010 on the checked-in model (one adapter,
+  and two adapters at scale 0.5) and 0.00066 on Qwen2.5-0.5B Q4_K_M; the
+  adapters change the greedy output in every case.
+  `scripts/make_lora_adapter.py` writes synthetic test adapters and
+  `scripts/gen_reference.py --lora` produces the references.
 
 ## v2.0.0 — Inference engine rewritten and verified against llama.cpp (2026-12-13)
 
