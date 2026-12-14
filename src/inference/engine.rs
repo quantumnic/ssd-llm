@@ -58,10 +58,12 @@ pub struct ModelParams {
     pub rope_freq_factors: Vec<f32>,
 }
 
-/// A 2-D weight matrix stored as a byte range of the model mmap.
+/// A 2-D weight matrix stored as a byte range of one of the model's mmaps.
 #[derive(Debug, Clone)]
 struct QMatrix {
     dtype: GgmlType,
+    /// Which file of a split model holds the data (index into `Engine::mmaps`)
+    shard: usize,
     offset: usize,
     rows: usize,
     cols: usize,
@@ -233,8 +235,18 @@ struct LayerWeights {
     w_gate: QMatrix,
     w_up: QMatrix,
     w_down: QMatrix,
-    /// Byte range of this layer in the mmap, for paging hints
-    span: (usize, usize),
+    /// Byte ranges `(shard, start, end)` of this layer, for paging hints. A
+    /// layer of a split model can straddle two files.
+    spans: Vec<(usize, usize, usize)>,
+}
+
+impl LayerWeights {
+    fn bytes(&self) -> usize {
+        self.spans
+            .iter()
+            .map(|&(_, lo, hi)| hi.saturating_sub(lo))
+            .sum()
+    }
 }
 
 /// Key/value cache of one conversation.
@@ -283,7 +295,8 @@ pub enum Output {
 
 pub struct Engine {
     gguf: GgufFile,
-    mmap: Mmap,
+    /// One mapping per file (several for a split model)
+    mmaps: Vec<Mmap>,
     params: ModelParams,
     tokenizer: Tokenizer,
     token_embd: QMatrix,
@@ -350,16 +363,24 @@ impl Engine {
     pub fn open(path: &Path, memory_budget: usize) -> Result<Self> {
         init_thread_pool();
         let gguf = GgufFile::open(path)?;
-        let file = File::open(path).context("Failed to open model file")?;
-        // SAFETY: the file is opened read-only and mapped privately; we never
-        // write through the mapping. External truncation of the file while
-        // mapped is outside what this process can guard against.
-        let mmap = unsafe { Mmap::map(&file)? };
-        Self::from_parts(gguf, mmap, memory_budget)
+        let mut mmaps = Vec::with_capacity(gguf.shards.len());
+        for shard in &gguf.shards {
+            let file = File::open(&shard.path)
+                .with_context(|| format!("Failed to open model file {}", shard.path.display()))?;
+            // SAFETY: the file is opened read-only and mapped privately; we
+            // never write through the mapping. External truncation of the
+            // file while mapped is outside what this process can guard against.
+            let mmap = unsafe { Mmap::map(&file)? };
+            if mmap.len() as u64 != shard.file_size {
+                bail!("{} changed while it was being opened", shard.path.display());
+            }
+            mmaps.push(mmap);
+        }
+        Self::from_parts(gguf, mmaps, memory_budget)
             .with_context(|| format!("Cannot run model {}", path.display()))
     }
 
-    fn from_parts(gguf: GgufFile, mmap: Mmap, memory_budget: usize) -> Result<Self> {
+    fn from_parts(gguf: GgufFile, mmaps: Vec<Mmap>, memory_budget: usize) -> Result<Self> {
         let arch = gguf.architecture().to_string();
         let rope_kind = match arch.as_str() {
             "llama" => RopeKind::Norm,
@@ -415,8 +436,10 @@ impl Engine {
             Some(other) => bail!("rope scaling type '{}' is not supported yet", other),
         };
 
-        let map: &[u8] = &mmap;
-        let data_offset = gguf.data_offset as usize;
+        // Where a tensor's data lives: its file's mapping and data offset.
+        let loc = |t: &TensorInfo| -> (&[u8], usize) {
+            (&mmaps[t.shard], gguf.shards[t.shard].data_offset as usize)
+        };
         let mut used: HashSet<&str> = HashSet::new();
 
         let mut matrix =
@@ -425,6 +448,7 @@ impl Engine {
                     .find_tensor(name)
                     .ok_or_else(|| anyhow::anyhow!("missing tensor '{}'", name))?;
                 used.insert(t.name.as_str());
+                let (map, data_offset) = loc(t);
                 make_matrix(t, data_offset, map.len(), rows, cols)
             };
 
@@ -443,6 +467,7 @@ impl Engine {
                 .find_tensor(name)
                 .ok_or_else(|| anyhow::anyhow!("missing tensor '{}'", name))?;
             used_vec.insert(t.name.as_str());
+            let (map, data_offset) = loc(t);
             read_vector(t, map, data_offset, len)
         };
         let output_norm = vector("output_norm.weight", n_embd)?;
@@ -483,12 +508,17 @@ impl Engine {
             let k_norm = opt_vec(&mut vector, "attn_k_norm.weight", head_dim)?;
 
             let prefix = format!("blk.{}.", l);
-            let mut lo = usize::MAX;
-            let mut hi = 0usize;
+            let mut spans: Vec<(usize, usize, usize)> = Vec::new();
             for t in gguf.tensors.iter().filter(|t| t.name.starts_with(&prefix)) {
-                let s = data_offset + t.offset as usize;
-                lo = lo.min(s);
-                hi = hi.max(s + t.size_bytes as usize);
+                let s = loc(t).1 + t.offset as usize;
+                let e = s + t.size_bytes as usize;
+                match spans.iter_mut().find(|sp| sp.0 == t.shard) {
+                    Some(sp) => {
+                        sp.1 = sp.1.min(s);
+                        sp.2 = sp.2.max(e);
+                    }
+                    None => spans.push((t.shard, s, e)),
+                }
             }
 
             layers.push(LayerWeights {
@@ -507,13 +537,14 @@ impl Engine {
                 w_gate,
                 w_up,
                 w_down,
-                span: (lo, hi),
+                spans,
             });
         }
 
         // Llama 3.1+ stores per-frequency RoPE divisors as a tensor.
         let rope_freq_factors = match gguf.find_tensor("rope_freqs.weight") {
             Some(t) => {
+                let (map, data_offset) = loc(t);
                 let f = read_vector(t, map, data_offset, rope_dims / 2)?;
                 if f.iter().any(|x| !x.is_finite() || *x <= 0.0) {
                     bail!("rope_freqs.weight contains non-positive or non-finite factors");
@@ -572,7 +603,7 @@ impl Engine {
         // Residency plan: the embedding/output tables are always needed, then
         // as many leading layers as fit the budget are pinned.
         let fixed = token_embd.rows * token_embd.row_bytes
-            + if output.offset == token_embd.offset {
+            + if (output.shard, output.offset) == (token_embd.shard, token_embd.offset) {
                 0
             } else {
                 output.rows * output.row_bytes
@@ -580,7 +611,7 @@ impl Engine {
         let mut remaining = memory_budget.saturating_sub(fixed);
         let mut n_pinned = 0;
         for layer in &layers {
-            let size = layer.span.1.saturating_sub(layer.span.0);
+            let size = layer.bytes();
             if size > remaining {
                 break;
             }
@@ -607,7 +638,7 @@ impl Engine {
 
         Ok(Self {
             gguf,
-            mmap,
+            mmaps,
             params,
             tokenizer,
             token_embd,
@@ -639,8 +670,19 @@ impl Engine {
     pub fn streamed_bytes_per_pass(&self) -> usize {
         self.layers[self.n_pinned..]
             .iter()
-            .map(|l| l.span.1.saturating_sub(l.span.0))
+            .map(LayerWeights::bytes)
             .sum()
+    }
+
+    /// The mapped file holding a matrix.
+    fn map_of(&self, m: &QMatrix) -> &[u8] {
+        &self.mmaps[m.shard]
+    }
+
+    /// `out = m · x` for `t` input vectors. Every weight-matrix product of
+    /// the forward pass goes through here.
+    fn mm(&self, m: &QMatrix, x: &[f32], t: usize, out: &mut [f32]) {
+        m.matmul(self.map_of(m), x, t, out);
     }
 
     pub fn new_session(&self) -> Session {
@@ -667,20 +709,20 @@ impl Engine {
     /// Advise the OS about a layer's pages.
     fn advise(&self, layer: usize, advice: libc::c_int) {
         #[cfg(unix)]
-        {
-            let (lo, hi) = self.layers[layer].span;
-            if hi <= lo || hi > self.mmap.len() {
-                return;
+        for &(shard, lo, hi) in &self.layers[layer].spans {
+            let mmap = &self.mmaps[shard];
+            if hi <= lo || hi > mmap.len() {
+                continue;
             }
             // madvise needs a page-aligned start.
             // SAFETY: sysconf has no preconditions.
             let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as usize;
             let start = lo / page * page;
-            // SAFETY: [start, hi) lies inside the live mapping (checked above)
-            // and the advice values used here never invalidate the mapping.
+            // SAFETY: [start, hi) lies inside this live mapping (checked
+            // above) and the advice values used here never invalidate it.
             unsafe {
                 libc::madvise(
-                    self.mmap.as_ptr().add(start) as *mut libc::c_void,
+                    mmap.as_ptr().add(start) as *mut libc::c_void,
                     hi - start,
                     advice,
                 );
@@ -735,7 +777,6 @@ impl Engine {
         output: Output,
     ) -> Result<Vec<f32>> {
         let p = &self.params;
-        let map: &[u8] = &self.mmap;
         let t = tokens.len();
         let n_embd = p.n_embd;
         let head_dim = p.head_dim;
@@ -749,7 +790,11 @@ impl Engine {
         let mut x = vec![0.0f32; t * n_embd];
         for (ti, &tok) in tokens.iter().enumerate() {
             self.token_embd
-                .read_row(map, tok as usize, &mut x[ti * n_embd..(ti + 1) * n_embd])
+                .read_row(
+                    self.map_of(&self.token_embd),
+                    tok as usize,
+                    &mut x[ti * n_embd..(ti + 1) * n_embd],
+                )
                 .with_context(|| format!("invalid token id {}", tok))?;
         }
 
@@ -777,9 +822,9 @@ impl Engine {
             xn.par_chunks_mut(n_embd)
                 .for_each(|c| rms_norm(c, &layer.attn_norm, p.norm_eps));
 
-            layer.wq.matmul(map, &xn, t, &mut q);
-            layer.wk.matmul(map, &xn, t, &mut k);
-            layer.wv.matmul(map, &xn, t, &mut v);
+            self.mm(&layer.wq, &xn, t, &mut q);
+            self.mm(&layer.wk, &xn, t, &mut k);
+            self.mm(&layer.wv, &xn, t, &mut v);
             add_bias(&mut q, layer.bq.as_deref());
             add_bias(&mut k, layer.bk.as_deref());
             add_bias(&mut v, layer.bv.as_deref());
@@ -839,7 +884,7 @@ impl Engine {
                 },
             );
 
-            layer.wo.matmul(map, &attn, t, &mut proj);
+            self.mm(&layer.wo, &attn, t, &mut proj);
             add_bias(&mut proj, layer.bo.as_deref());
             for (xi, pi) in x.iter_mut().zip(proj.iter()) {
                 *xi += pi;
@@ -853,12 +898,12 @@ impl Engine {
             let n_ff = layer.w_gate.rows;
             let mut gate = vec![0.0f32; t * n_ff];
             let mut up = vec![0.0f32; t * n_ff];
-            layer.w_gate.matmul(map, &xn, t, &mut gate);
-            layer.w_up.matmul(map, &xn, t, &mut up);
+            self.mm(&layer.w_gate, &xn, t, &mut gate);
+            self.mm(&layer.w_up, &xn, t, &mut up);
             for (g, u) in gate.iter_mut().zip(up.iter()) {
                 *g = silu(*g) * u;
             }
-            layer.w_down.matmul(map, &gate, t, &mut proj);
+            self.mm(&layer.w_down, &gate, t, &mut proj);
             for (xi, pi) in x.iter_mut().zip(proj.iter()) {
                 *xi += pi;
             }
@@ -883,14 +928,14 @@ impl Engine {
                 let mut h = x[(t - 1) * n_embd..].to_vec();
                 rms_norm(&mut h, &self.output_norm, p.norm_eps);
                 let mut logits = vec![0.0f32; p.n_vocab];
-                self.output.matmul(map, &h, 1, &mut logits);
+                self.mm(&self.output, &h, 1, &mut logits);
                 Ok(logits)
             }
             Output::AllLogits => {
                 x.par_chunks_mut(n_embd)
                     .for_each(|c| rms_norm(c, &self.output_norm, p.norm_eps));
                 let mut logits = vec![0.0f32; t * p.n_vocab];
-                self.output.matmul(map, &x, t, &mut logits);
+                self.mm(&self.output, &x, t, &mut logits);
                 Ok(logits)
             }
         }
@@ -1017,6 +1062,7 @@ fn make_matrix(
     }
     Ok(QMatrix {
         dtype: t.dtype,
+        shard: t.shard,
         offset: start,
         rows: r,
         cols: c,

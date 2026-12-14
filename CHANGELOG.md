@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **Split GGUF models** (`llama-gguf-split` output, `name-00001-of-0000N.gguf`):
+  opening any part loads the whole model; each part is mapped separately and
+  layers that straddle two files are paged in and out per file. Missing parts,
+  inconsistent `split.no`/`split.count`, a wrong `split.tensors.count`, tensors
+  present twice and unrecognized file names are clear errors. Logits are
+  bit-identical to the unsplit file (tested on the checked-in model split in
+  three and on Qwen2.5-0.5B Q4_K_M split in eight, which also passes the
+  llama.cpp reference with worst error 0.00085).
+
 ## v2.0.0 — Inference engine rewritten and verified against llama.cpp (2026-12-13)
 
 ### Changed

@@ -67,6 +67,9 @@ ssd-llm perplexity model.gguf text.txt
 
 # Model metadata
 ssd-llm info model.gguf
+
+# A split model: pass the first part, the others are found next to it
+ssd-llm run model-00001-of-00003.gguf --prompt "Hello"
 ```
 
 Logs go to stderr; stdout carries only the generated text.
@@ -133,11 +136,12 @@ How the server behaves:
 | **Architectures** | `llama` (Llama 2/3, TinyLlama, SmolLM, Mistral-style), `qwen2`, `qwen3` |
 | **Quantization** | F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q8_1, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS |
 | **Tokenizers** | SentencePiece and byte-level BPE (GPT-2, Llama 3, Qwen, SmolLM pre-tokenizers) |
+| **Files** | Single GGUF files and split models from `llama-gguf-split` (`name-00001-of-0000N.gguf`; pass any part, the others are found next to it) |
 
 Anything else is refused with an error message when the model is opened.
 ssd-llm never runs a model it cannot evaluate exactly: unsupported
 architectures, quantization formats (IQ1/IQ2/IQ3, TQ, MXFP4), mixture-of-experts
-models, split GGUF files and files containing tensors the engine does not
+models and files containing tensors the engine does not
 apply all fail up front instead of producing wrong text.
 
 ## Correctness

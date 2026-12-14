@@ -19,6 +19,12 @@ impl SsdStreamer {
     pub fn new(path: &Path, budget: usize) -> Result<Self> {
         // We need to parse the GGUF header to get data_offset
         let gguf = GgufFile::open(path)?;
+        if gguf.shard_count() > 1 {
+            anyhow::bail!(
+                "{} is a split model; the SSD streamer reads single files only",
+                path.display()
+            );
+        }
         let loader = MmapLoader::new(path, gguf.data_offset)?;
 
         info!(

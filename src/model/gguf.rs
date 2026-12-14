@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::fs::File;
 use std::io::{BufReader, Read, Seek};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const GGUF_MAGIC: u32 = 0x46554747; // "GGUF" in little-endian
 
@@ -224,18 +224,84 @@ pub struct TensorInfo {
     pub name: String,
     pub dimensions: Vec<u64>,
     pub dtype: GgmlType,
-    pub offset: u64, // offset from start of data section
+    pub offset: u64, // offset from start of the data section of its shard
     pub size_bytes: u64,
+    /// Index into `GgufFile::shards` of the file holding this tensor's data
+    /// (always 0 for an unsplit model).
+    pub shard: usize,
+}
+
+/// One file of a (possibly split) GGUF model.
+#[derive(Debug, Clone)]
+pub struct GgufShard {
+    /// Empty when the header was parsed from a reader rather than a file.
+    pub path: PathBuf,
+    /// Absolute offset in this file where its tensor data begins
+    pub data_offset: u64,
+    pub file_size: u64,
 }
 
 pub struct GgufFile {
     pub header: GgufHeader,
     pub metadata: HashMap<String, MetadataValue>,
+    /// Tensors of all shards, in file order
     pub tensors: Vec<TensorInfo>,
-    pub data_offset: u64, // absolute file offset where tensor data begins
+    /// Data offset of the first shard. Tensors of other shards are relative
+    /// to their own shard's `data_offset`; see `shards`.
+    pub data_offset: u64,
+    /// Total size of all shards in bytes
     pub file_size: u64,
+    /// The files making up the model: one, or every part of a split model
+    /// written by `llama-gguf-split`, in order.
+    pub shards: Vec<GgufShard>,
     /// tensor name → index into `tensors`
     tensor_index: HashMap<String, usize>,
+}
+
+/// Metadata keys written by `llama-gguf-split`.
+const KEY_SPLIT_NO: &str = "split.no";
+const KEY_SPLIT_COUNT: &str = "split.count";
+const KEY_SPLIT_TENSORS: &str = "split.tensors.count";
+/// llama.cpp limits a split to this many files (`LLAMA_MAX_SPLITS` analog;
+/// the file name format has five digits).
+const MAX_SPLITS: u64 = 99_999;
+
+/// `PREFIX-00002-of-00005.gguf` → `("PREFIX", 2, 5)`, as `llama_split_path`
+/// writes them (1-based part numbers, five digits).
+fn parse_split_name(file_name: &str) -> Option<(&str, u64, u64)> {
+    let stem = file_name.strip_suffix(".gguf")?;
+    // "-NNNNN-of-NNNNN" is 15 bytes
+    if stem.len() < 16 || !stem.is_char_boundary(stem.len() - 15) {
+        return None;
+    }
+    let (prefix, tail) = stem.split_at(stem.len() - 15);
+    let b = tail.as_bytes();
+    let digits = |s: &[u8]| s.iter().all(u8::is_ascii_digit);
+    if b[0] != b'-' || &b[6..10] != b"-of-" || !digits(&b[1..6]) || !digits(&b[10..15]) {
+        return None;
+    }
+    let no = tail[1..6].parse().ok()?;
+    let count = tail[10..15].parse().ok()?;
+    Some((prefix, no, count))
+}
+
+/// 0-based part number of one file of a split model.
+fn split_no(g: &GgufFile, path: &Path) -> Result<u64> {
+    g.metadata
+        .get(KEY_SPLIT_NO)
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "{}: part of a split model without a valid {}",
+                path.display(),
+                KEY_SPLIT_NO
+            )
+        })
+}
+
+/// File name of part `no` (1-based) of `count`.
+fn split_file_name(prefix: &str, no: u64, count: u64) -> String {
+    format!("{}-{:05}-of-{:05}.gguf", prefix, no, count)
 }
 
 /// Upper bounds that keep a corrupt or hostile header from driving huge
@@ -247,12 +313,167 @@ const MAX_STRING_LEN: u64 = 64 * 1024 * 1024;
 const MAX_ARRAY_DEPTH: u32 = 4;
 
 impl GgufFile {
+    /// Open a GGUF model. When the file is one part of a split model
+    /// (`split.count` > 1, written by `llama-gguf-split`), every part is
+    /// located from the file name (`PREFIX-00001-of-0000N.gguf`; a symlink to
+    /// a part works too) and the result describes the whole model: metadata
+    /// of the first part, tensors of all parts.
     pub fn open(path: &Path) -> Result<Self> {
-        let file = File::open(path).context("Failed to open GGUF file")?;
+        let opened = Self::open_single(path)?;
+        let count = match opened.metadata.get(KEY_SPLIT_COUNT) {
+            None => return Ok(opened),
+            Some(v) => v
+                .as_u64()
+                .ok_or_else(|| anyhow::anyhow!("{} is not an integer", KEY_SPLIT_COUNT))?,
+        };
+        if count == 0 || count > MAX_SPLITS {
+            bail!("{}: invalid {} {}", path.display(), KEY_SPLIT_COUNT, count);
+        }
+        if count == 1 {
+            return Ok(opened);
+        }
+        let this_no = split_no(&opened, path)?;
+
+        // Find the other parts next to the file, or next to the target of a
+        // symlink whose own name does not follow the pattern.
+        let locate = |p: &Path| -> Option<(PathBuf, String, u64, u64)> {
+            let name = p.file_name()?.to_str()?;
+            let (prefix, no, cnt) = parse_split_name(name)?;
+            let dir = p.parent().map(Path::to_path_buf).unwrap_or_default();
+            Some((dir, prefix.to_string(), no, cnt))
+        };
+        let (dir, prefix, name_no, name_count) = locate(path)
+            .or_else(|| std::fs::canonicalize(path).ok().and_then(|p| locate(&p)))
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "{} is part {} of a split model with {} parts, but its file name does not \
+                     follow the llama-gguf-split pattern PREFIX-{:05}-of-{:05}.gguf, so the \
+                     other parts cannot be found",
+                    path.display(),
+                    this_no + 1,
+                    count,
+                    this_no + 1,
+                    count
+                )
+            })?;
+        if name_count != count || name_no != this_no + 1 {
+            bail!(
+                "{}: file name says part {} of {}, but its metadata says part {} of {}",
+                path.display(),
+                name_no,
+                name_count,
+                this_no + 1,
+                count
+            );
+        }
+
+        let mut opened = Some(opened);
+        let mut parts = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            let part = if i == this_no {
+                opened.take().expect("opened part used once")
+            } else {
+                let p = dir.join(split_file_name(&prefix, i + 1, count));
+                if !p.exists() {
+                    bail!(
+                        "split model is missing part {} of {}: {} does not exist",
+                        i + 1,
+                        count,
+                        p.display()
+                    );
+                }
+                let g = Self::open_single(&p)?;
+                let c = g.metadata.get(KEY_SPLIT_COUNT).and_then(|v| v.as_u64());
+                if c != Some(count) {
+                    bail!(
+                        "{}: {} is {:?}, expected {} like the other parts",
+                        p.display(),
+                        KEY_SPLIT_COUNT,
+                        c,
+                        count
+                    );
+                }
+                if split_no(&g, &p)? != i {
+                    bail!(
+                        "{}: {} is {}, expected {} (0-based) for part {} of {}",
+                        p.display(),
+                        KEY_SPLIT_NO,
+                        split_no(&g, &p)?,
+                        i,
+                        i + 1,
+                        count
+                    );
+                }
+                g
+            };
+            parts.push(part);
+        }
+        Self::merge(parts)
+    }
+
+    /// Combine the parts of a split model (in order) into one description.
+    fn merge(parts: Vec<GgufFile>) -> Result<Self> {
+        let mut parts = parts.into_iter();
+        let mut model = parts.next().expect("at least one part");
+        let expected = model
+            .metadata
+            .get(KEY_SPLIT_TENSORS)
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "first part of the split model has no valid {}",
+                    KEY_SPLIT_TENSORS
+                )
+            })?;
+        for part in parts {
+            let shard = model.shards.len();
+            let path = part.shards[0].path.clone();
+            model.file_size += part.file_size;
+            model.shards.push(part.shards[0].clone());
+            for mut t in part.tensors {
+                if model.tensor_index.contains_key(&t.name) {
+                    bail!(
+                        "tensor '{}' appears in more than one part of the split model \
+                         (again in {})",
+                        t.name,
+                        path.display()
+                    );
+                }
+                t.shard = shard;
+                model
+                    .tensor_index
+                    .insert(t.name.clone(), model.tensors.len());
+                model.tensors.push(t);
+            }
+        }
+        if model.tensors.len() as u64 != expected {
+            bail!(
+                "split model has {} tensors in {} parts, but {} says {}",
+                model.tensors.len(),
+                model.shards.len(),
+                KEY_SPLIT_TENSORS,
+                expected
+            );
+        }
+        model.header.tensor_count = model.tensors.len() as u64;
+        Ok(model)
+    }
+
+    /// Parse one file, without looking for other parts.
+    fn open_single(path: &Path) -> Result<Self> {
+        let file = File::open(path)
+            .with_context(|| format!("Failed to open GGUF file {}", path.display()))?;
         let file_size = file.metadata()?.len();
         let mut reader = BufReader::new(file);
-        Self::parse(&mut reader, file_size)
-            .with_context(|| format!("Failed to parse GGUF file {}", path.display()))
+        let mut g = Self::parse(&mut reader, file_size)
+            .with_context(|| format!("Failed to parse GGUF file {}", path.display()))?;
+        g.shards[0].path = path.to_path_buf();
+        Ok(g)
+    }
+
+    /// Number of files the model is stored in.
+    pub fn shard_count(&self) -> usize {
+        self.shards.len()
     }
 
     /// Parse a GGUF header from any seekable reader. `file_size` bounds every
@@ -292,16 +513,6 @@ impl GgufFile {
             let key = read_gguf_string(reader, file_size)?;
             let value = read_metadata_value(reader, file_size)?;
             metadata.insert(key, value);
-        }
-
-        if let Some(n) = metadata.get("split.count").and_then(|v| v.as_u64()) {
-            if n > 1 {
-                bail!(
-                    "Split GGUF files ({} parts) are not supported yet; merge them with \
-                     `llama-gguf-split --merge` first",
-                    n
-                );
-            }
         }
 
         // Do not pre-allocate from the untrusted count: grow as entries parse.
@@ -346,6 +557,7 @@ impl GgufFile {
                 dtype,
                 offset,
                 size_bytes,
+                shard: 0,
             });
         }
 
@@ -395,6 +607,11 @@ impl GgufFile {
             tensors,
             data_offset,
             file_size,
+            shards: vec![GgufShard {
+                path: PathBuf::new(),
+                data_offset,
+                file_size,
+            }],
             tensor_index,
         })
     }
@@ -622,6 +839,20 @@ mod tests {
         assert_eq!(GgmlType::IQ1S.block_layout(), Some((256, 50)));
         assert_eq!(GgmlType::IQ1M.block_layout(), Some((256, 56)));
         assert_eq!(GgmlType::Unknown(77).block_layout(), None);
+    }
+
+    #[test]
+    fn split_file_names() {
+        assert_eq!(parse_split_name("m-00002-of-00005.gguf"), Some(("m", 2, 5)));
+        assert_eq!(
+            parse_split_name("a-b-00001-of-00012.gguf"),
+            Some(("a-b", 1, 12))
+        );
+        assert_eq!(parse_split_name("-00001-of-00002.gguf"), None);
+        assert_eq!(parse_split_name("m-0001-of-00002.gguf"), None);
+        assert_eq!(parse_split_name("m-00001-of-00002.bin"), None);
+        assert_eq!(parse_split_name("model.gguf"), None);
+        assert_eq!(split_file_name("m", 3, 10), "m-00003-of-00010.gguf");
     }
 
     #[test]
