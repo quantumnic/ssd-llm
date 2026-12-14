@@ -130,9 +130,9 @@ How the server behaves:
 
 | | |
 |---|---|
-| **Architectures** | `llama` (Llama 2/3, TinyLlama, SmolLM, Mistral-style), `qwen2`, `qwen3` |
+| **Architectures** | `llama` (Llama 2/3, TinyLlama, SmolLM, Mistral-style), `qwen2`, `qwen3`, `gemma2` (Gemma 2), `phi3` (Phi-3.5, Phi-4-mini; context capped at 4096) |
 | **Quantization** | F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q8_1, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS |
-| **Tokenizers** | SentencePiece and byte-level BPE (GPT-2, Llama 3, Qwen, SmolLM pre-tokenizers) |
+| **Tokenizers** | SentencePiece and byte-level BPE (GPT-2, Llama 3, Qwen, SmolLM, GPT-4o pre-tokenizers) |
 
 Anything else is refused with an error message when the model is opened.
 ssd-llm never runs a model it cannot evaluate exactly: unsupported
@@ -161,6 +161,8 @@ SSD_LLM_TEST_MODELS=refs cargo test --release --test reference
 This has been run for Llama 3.2 1B, TinyLlama 1.1B, SmolLM2 135M, Qwen2.5
 0.5B, Qwen3 0.6B and the tinyllamas story models, covering every quantization
 format listed above. The largest difference seen was 0.0009 in log-probability.
+Gemma 2 2B IT, Phi-3.5-mini-instruct and Phi-4-mini-instruct (all Q4_K_M) are
+verified the same way, with largest differences of 0.0028, 0.0001 and 0.0012.
 
 The reference is produced from an F32 copy of each model with llama.cpp's
 flash attention off and an F32 KV cache. llama.cpp's defaults trade a little

@@ -45,6 +45,9 @@ pub enum PreTokenizer {
     Qwen2,
     /// SmolLM / StarCoder family: single digits, then GPT-2
     SmolLm,
+    /// GPT-4o / Phi-4 family: case-aware words with trailing contractions,
+    /// digit groups of up to 3
+    Gpt4o,
 }
 
 pub struct Tokenizer {
@@ -137,6 +140,7 @@ impl Tokenizer {
             | "minerva-7b" => (PreTokenizer::SmolLm, false),
             "gpt-2" | "gpt2" | "mpt" | "olmo" | "jais" | "trillion" | "granite-docling"
             | "phi-2" | "roberta-bpe" | "gigachat" => (PreTokenizer::Gpt2, false),
+            "gpt-4o" | "minimax-m2" => (PreTokenizer::Gpt4o, false),
             "default" => (PreTokenizer::Default, false),
             other => {
                 if kind == VocabKind::Bpe {
@@ -886,6 +890,92 @@ fn m_llama3(s: &[char], pos: usize) -> usize {
 fn m_qwen2(s: &[char], pos: usize) -> usize {
     m_llama3_like(s, pos, 1)
 }
+/// Letter that is not ASCII lowercase (`(?=\p{L})[^a-z]` in llama.cpp's
+/// collapsed regex, where every non-ASCII letter counts as both cases).
+fn is_upperish(c: char) -> bool {
+    is_letter(c) && !c.is_ascii_lowercase()
+}
+/// Letter that is not ASCII uppercase (`(?=\p{L})[^A-Z]`).
+fn is_lowerish(c: char) -> bool {
+    is_letter(c) && !c.is_ascii_uppercase()
+}
+
+/// `[^\r\n\p{L}\p{N}]?` prefix of the GPT-4o word expressions: the
+/// length of an optional prefix at `pos` (0 or 1).
+fn gpt4o_prefix(s: &[char], pos: usize) -> usize {
+    let c = s[pos];
+    usize::from(c != '\r' && c != '\n' && !is_letter(c) && !is_number(c))
+}
+
+/// GPT-4o expression (llama.cpp `LLAMA_VOCAB_PRE_TYPE_GPT4O`), with the
+/// backtracking of `std::regex` spelled out:
+///
+/// ```text
+/// [^\r\n\p{L}\p{N}]?U*L+(?:'s|'t|'re|'ve|'m|'ll|'d)?
+/// | [^\r\n\p{L}\p{N}]?U+L*(?:'s|'t|'re|'ve|'m|'ll|'d)?
+/// | \p{N}{1,3} | ?[^\s\p{L}\p{N}]+[\r\n/]* | \s*[\r\n]+ | \s+(?!\S) | \s+
+/// ```
+///
+/// where U is a letter other than a-z and L a letter other than A-Z;
+/// contractions are case-insensitive.
+fn m_gpt4o(s: &[char], pos: usize) -> usize {
+    let n = s.len();
+    let word = |start: usize, upper_min: usize| -> usize {
+        // U{upper_min,} greedy, then L+ (or L* when U+ matched), backtracking
+        // the U run until the rest matches.
+        let u = run(s, start, is_upperish);
+        let mut k = u;
+        loop {
+            if k < upper_min {
+                return 0;
+            }
+            let l = run(s, start + k, is_lowerish);
+            if l >= 1 || (upper_min >= 1 && k >= 1) {
+                let end = start + k + l;
+                let c = if end < n {
+                    contraction(s, end, true)
+                } else {
+                    0
+                };
+                return k + l + c;
+            }
+            if k == 0 {
+                return 0;
+            }
+            k -= 1;
+        }
+    };
+    let pre = gpt4o_prefix(s, pos);
+    // A prefix character is never a letter, so the word must follow it.
+    for upper_min in [0, 1] {
+        if pos + pre < n {
+            let w = word(pos + pre, upper_min);
+            if w > 0 {
+                return pre + w;
+            }
+        }
+    }
+    let nd = run(s, pos, is_number);
+    if nd > 0 {
+        return nd.min(3);
+    }
+    let sp = usize::from(s[pos] == ' ');
+    let other = run(s, pos + sp, is_other);
+    if other > 0 {
+        let tail = run(s, pos + sp + other, |c| c == '\r' || c == '\n' || c == '/');
+        return sp + other + tail;
+    }
+    let ws = run(s, pos, is_space);
+    if ws > 0 {
+        if let Some(last) = (0..ws).rev().find(|&i| matches!(s[pos + i], '\r' | '\n')) {
+            return last + 1;
+        }
+        let n = ws_not_before_nonspace(s, pos);
+        return if n > 0 { n } else { ws };
+    }
+    0
+}
+
 fn m_single_number(s: &[char], pos: usize) -> usize {
     usize::from(is_number(s[pos]))
 }
@@ -940,6 +1030,7 @@ fn pretokenize(pre: PreTokenizer, text: &str) -> Vec<String> {
         PreTokenizer::Llama3 => &[m_llama3],
         PreTokenizer::Qwen2 => &[m_qwen2],
         PreTokenizer::SmolLm => &[m_single_number, m_gpt2],
+        PreTokenizer::Gpt4o => &[m_gpt4o],
     };
     let mut pieces = vec![text.chars().collect::<Vec<char>>()];
     for m in matchers {
@@ -1066,6 +1157,26 @@ mod tests {
             vec!["a", "\n\n", "b"]
         );
         assert_eq!(words(PreTokenizer::Llama3, "I'M"), vec!["I", "'M"]);
+    }
+
+    #[test]
+    fn gpt4o_pretokenizer() {
+        assert_eq!(
+            words(PreTokenizer::Gpt4o, "Hello World's HTTPServer 12345"),
+            vec!["Hello", " World's", " HTTPServer", " ", "123", "45"]
+        );
+        assert_eq!(
+            words(PreTokenizer::Gpt4o, "a/b\n\n  c"),
+            vec!["a", "/b", "\n\n", " ", " c"]
+        );
+        assert_eq!(
+            words(PreTokenizer::Gpt4o, "x.//\ny"),
+            vec!["x", ".//\n", "y"]
+        );
+        assert_eq!(
+            words(PreTokenizer::Gpt4o, "naïve CAFÉs"),
+            vec!["naïve", " CAFÉs"]
+        );
     }
 
     #[test]
