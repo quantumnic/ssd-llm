@@ -1,5 +1,95 @@
 # Changelog
 
+## v2.1.0 — More models, formats and speed (2026-12-14)
+
+### Added
+
+- **Faster CPU inference** (`src/model/qdot.rs`): fused NEON decode + dot
+  kernels for Q4_0, Q5_0, Q8_0, Q4_K, Q5_K and Q6_K during generation, and a
+  tiled multiply through Accelerate's `cblas_sgemm` for prompts on macOS.
+  Prompts are about 4x faster and generation 1.3-1.7x faster than v2.0.0;
+  output stays within float rounding (see `BENCHMARKS.md`). Linux x86-64
+  keeps the previous code path.
+- The reference test now checks token-by-token generation against llama.cpp
+  separately from batched prompt evaluation, since the two use different
+  kernels.
+- **`gemma2` architecture**: embedding scaling, post-attention and post-FFN
+  norms, GeGLU with ggml's f16-table GELU, attention and final logit
+  soft-capping, and alternating sliding-window/global attention layers (the
+  4096-token window itself is covered by unit tests and a 979-token Gemma 3
+  run, not by a Gemma 2 prompt longer than the window).
+  Verified against llama.cpp on Gemma 2 2B IT (Q4_K_M, worst log-probability
+  error 0.0028).
+- **`phi3` architecture**: fused QKV and gate/up tensors, partial rotary
+  embeddings, LongRoPE short factors with `rope.scaling.attn_factor`. The
+  context is capped at `rope.scaling.original_context_length` (4096), since
+  llama.cpp only switches to the long factors beyond it. Verified on
+  Phi-3.5-mini-instruct (Q4_K_M, worst error 0.0001) and Phi-4-mini-instruct
+  (Q4_K_M, worst error 0.0012).
+- **`gpt-4o` pre-tokenizer** (Phi-4 family) for byte-level BPE vocabularies.
+- `scripts/gen_reference.py`: `--ctx` and `--prompt-file` options (long
+  prompts for sliding-window checks), a time-based wait for large models, and
+  `--no-op-offload` so every operation stays on the CPU.
+- **Split GGUF models** (`llama-gguf-split` output, `name-00001-of-0000N.gguf`):
+  opening any part loads the whole model; each part is mapped separately and
+  layers that straddle two files are paged in and out per file. Missing parts,
+  inconsistent `split.no`/`split.count`, a wrong `split.tensors.count`, tensors
+  present twice and unrecognized file names are clear errors. Logits are
+  bit-identical to the unsplit file (tested on the checked-in model split in
+  three and on Qwen2.5-0.5B Q4_K_M split in eight, which also passes the
+  llama.cpp reference with worst error 0.00085).
+- **LoRA adapters** in llama.cpp's GGUF format: `--lora PATH` (repeatable)
+  and `--lora-scale` on `run`, `chat` and `serve`. The quantized weights stay
+  untouched; each adapted matrix adds `scale * alpha / rank * B (A x)` to its
+  product, as llama.cpp does at runtime. Adapters are validated like
+  llama.cpp (`general.type`, `adapter.type`, architecture, tensor pairs,
+  shapes) and refused when they target tensors the engine does not adapt
+  (e.g. `token_embd.weight`). Verified against `llama-server --lora-scaled`:
+  worst log-probability error 0.00010 on the checked-in model (one adapter,
+  and two adapters at scale 0.5) and 0.00066 on Qwen2.5-0.5B Q4_K_M; the
+  adapters change the greedy output in every case.
+  `scripts/make_lora_adapter.py` writes synthetic test adapters and
+  `scripts/gen_reference.py --lora` produces the references.
+- **More quantization formats** (`src/model/iq_quant.rs`): IQ1_S, IQ1_M,
+  IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, TQ1_0, TQ2_0 and MXFP4. Each is
+  checked against a fixture decoded by the reference Python implementation
+  and end to end against llama.cpp (worst log-probability error 0.0011).
+  The lookup tables in `src/model/iq_tables.rs` are generated from the `gguf`
+  Python package by `scripts/gen_quant_fixtures.py` (MIT, from ggml).
+- **Release workflow** (`.github/workflows/release.yml`): on a `v*` tag it
+  checks the tag against the `Cargo.toml` version, builds release binaries for
+  `aarch64-apple-darwin`, `x86_64-unknown-linux-gnu` and
+  `aarch64-unknown-linux-gnu`, packages them as
+  `ssd-llm-<version>-<target>.tar.gz` with README and LICENSE, writes SHA-256
+  files and attaches everything to a GitHub Release. macOS binaries are not
+  signed or notarized.
+- **Packaging** (`packaging/`): a Homebrew formula (source build, with a
+  `service` block; `sha256` is a placeholder until the first release), a
+  launchd user LaunchAgent and a systemd user unit for running `ssd-llm serve`
+  in the background.
+- README: Install and "Run as a service" sections, config file documentation.
+
+### Changed
+
+- `ssd-llm serve` takes its model path, host, port and memory budget from
+  `ssd-llm.toml` when they are not given on the command line, so the model
+  argument is now optional. Flags override the file; defaults are unchanged.
+- `ssd-llm config --init` no longer writes keys for features that are not
+  connected to inference: `server.max_batch`, `inference.tensor_parallel`,
+  `sliding_window`, `sink_tokens`, `mmap_kv` and `kv_quantize`. Files that still
+  contain them parse as before.
+
+### Not supported yet
+
+- `gemma3` is implemented (per-head Q/K norms, local/global RoPE bases,
+  sliding window) but still refused: on a code prompt Gemma 3 270M and 1B
+  differ from llama.cpp by up to 0.017 in log-probability, above the 0.005
+  tolerance, although tokenization and the other prompts match. An
+  independent f64 evaluation of the same graph differs from llama.cpp by
+  0.007 on the same prompt, so the gap looks like float rounding amplified
+  by the model rather than a wrong graph. It stays refused until that is
+  settled.
+
 ## v2.0.0 — Inference engine rewritten and verified against llama.cpp (2026-12-13)
 
 ### Changed

@@ -89,6 +89,14 @@ enum Commands {
         /// Path to GBNF grammar file for constrained generation
         #[arg(long)]
         grammar_file: Option<PathBuf>,
+
+        /// LoRA adapter GGUF to apply (llama.cpp format) — can be given multiple times
+        #[arg(long = "lora")]
+        lora: Vec<PathBuf>,
+
+        /// Scale for every --lora adapter
+        #[arg(long, default_value_t = 1.0)]
+        lora_scale: f32,
     },
     /// Show model info from GGUF file
     Info {
@@ -110,20 +118,29 @@ enum Commands {
     },
     /// Start the Ollama- and OpenAI-compatible API server
     Serve {
-        /// Path to GGUF model file
-        model: PathBuf,
+        /// Path to GGUF model file (default: `path` under [model] in ssd-llm.toml)
+        model: Option<PathBuf>,
 
         /// RAM to spend on model weights, e.g. "8G", "512M"; layers beyond it are streamed from SSD
-        #[arg(long, default_value = "8G")]
-        memory_budget: String,
+        /// (default: ssd-llm.toml, else 8G)
+        #[arg(long)]
+        memory_budget: Option<String>,
 
-        /// Host to bind to
-        #[arg(long, default_value = "127.0.0.1")]
-        host: String,
+        /// Host to bind to (default: ssd-llm.toml, else 127.0.0.1)
+        #[arg(long)]
+        host: Option<String>,
 
-        /// Port to listen on
-        #[arg(long, default_value_t = 11434)]
-        port: u16,
+        /// Port to listen on (default: ssd-llm.toml, else 11434)
+        #[arg(long)]
+        port: Option<u16>,
+
+        /// LoRA adapter GGUF to apply (llama.cpp format) — can be given multiple times
+        #[arg(long = "lora")]
+        lora: Vec<PathBuf>,
+
+        /// Scale for every --lora adapter
+        #[arg(long, default_value_t = 1.0)]
+        lora_scale: f32,
     },
     /// Download a GGUF model from Hugging Face
     Pull {
@@ -181,6 +198,14 @@ enum Commands {
         /// Repetition penalty
         #[arg(long, default_value_t = 1.1)]
         repetition_penalty: f32,
+
+        /// LoRA adapter GGUF to apply (llama.cpp format) — can be given multiple times
+        #[arg(long = "lora")]
+        lora: Vec<PathBuf>,
+
+        /// Scale for every --lora adapter
+        #[arg(long, default_value_t = 1.0)]
+        lora_scale: f32,
     },
     /// Evaluate perplexity on a text file (measure model quality)
     Perplexity {
@@ -250,8 +275,22 @@ fn parse_memory_budget(s: &str) -> Result<usize> {
 
 /// Load a model for inference and say how it was placed in memory.
 fn open_engine(model: &std::path::Path, budget: usize) -> Result<inference::engine::Engine> {
+    open_engine_lora(model, budget, &[], 1.0)
+}
+
+/// `open_engine` with LoRA adapters applied at `lora_scale`.
+fn open_engine_lora(
+    model: &std::path::Path,
+    budget: usize,
+    lora: &[PathBuf],
+    lora_scale: f32,
+) -> Result<inference::engine::Engine> {
     let t = Instant::now();
-    let engine = inference::engine::Engine::open(model, budget)?;
+    let adapters = lora
+        .iter()
+        .map(|p| inference::lora::LoraAdapter::load(p, lora_scale))
+        .collect::<Result<Vec<_>>>()?;
+    let engine = inference::engine::Engine::open_with_lora(model, budget, &adapters)?;
     let p = engine.params();
     eprintln!(
         "Model: {} — {} ({} layers, {} embd, ctx {}), {} — loaded in {:.1}s",
@@ -263,6 +302,15 @@ fn open_engine(model: &std::path::Path, budget: usize) -> Result<inference::engi
         format_bytes(engine.gguf().file_size),
         t.elapsed().as_secs_f64()
     );
+    for a in &adapters {
+        eprintln!(
+            "LoRA: {} ({} matrices, alpha {}, scale {})",
+            a.path.display(),
+            a.weights.len(),
+            a.alpha,
+            a.scale
+        );
+    }
     if engine.resident_layers() < p.n_layer {
         eprintln!(
             "Memory: {} of {} layers in RAM; {} streamed from SSD on every pass",
@@ -365,6 +413,8 @@ fn main() -> Result<()> {
             system,
             grammar,
             grammar_file,
+            lora,
+            lora_scale,
         } => {
             use std::io::Write;
 
@@ -379,7 +429,7 @@ fn main() -> Result<()> {
 
             let budget = parse_memory_budget(&memory_budget)?;
             info!("Memory budget: {}", format_bytes(budget as u64));
-            let engine = open_engine(&model, budget)?;
+            let engine = open_engine_lora(&model, budget, &lora, lora_scale)?;
 
             let mut config = inference::transformer::InferenceConfig {
                 temperature,
@@ -506,13 +556,19 @@ fn main() -> Result<()> {
             memory_budget,
             host,
             port,
+            lora,
+            lora_scale,
         } => {
-            let budget = parse_memory_budget(&memory_budget)?;
+            let settings =
+                config::Config::load()?.resolve_serve(model, memory_budget, host, port)?;
+            let budget = parse_memory_budget(&settings.memory_budget)?;
             let server = api::server::ApiServer::new(api::server::ServerConfig {
-                host,
-                port,
-                model_path: model,
+                host: settings.host,
+                port: settings.port,
+                model_path: settings.model,
                 memory_budget: budget,
+                lora,
+                lora_scale,
             });
             server.run()?;
         }
@@ -580,6 +636,8 @@ fn main() -> Result<()> {
             max_tokens,
             template,
             repetition_penalty,
+            lora,
+            lora_scale,
         } => {
             use inference::chat_template::ChatTemplateFormat;
 
@@ -598,7 +656,7 @@ fn main() -> Result<()> {
                     other
                 ),
             };
-            let engine = open_engine(&model, budget)?;
+            let engine = open_engine_lora(&model, budget, &lora, lora_scale)?;
             let chat_config = inference::chat::ChatConfig {
                 temperature,
                 top_k,

@@ -4,8 +4,11 @@
 //! Design points:
 //!
 //! * Weights are never copied into f32 caches. A tensor is a byte range of the
-//!   mmap; each matrix row is dequantized into a small per-thread scratch
-//!   buffer right before its dot product. Resident memory is therefore the
+//!   mmap. For a single token, common quantized types are multiplied by fused
+//!   decode + dot kernels (`model::qdot`) that never write the row out as
+//!   f32; other types are dequantized row by row into a per-thread scratch
+//!   buffer. For several tokens, a small tile of rows is decoded and
+//!   multiplied with all tokens at once. Resident memory is therefore the
 //!   on-disk size of whatever pages the OS keeps, not 4-8x that.
 //! * One code path serves prefill and decode: `eval` takes any number of
 //!   tokens and walks the layers once ("layer-major"), so each layer's weights
@@ -16,15 +19,17 @@
 //!
 //! Output is verified against llama.cpp in `tests/reference.rs`.
 
+use crate::inference::lora::{LoraAdapter, LoraWeight};
 use crate::inference::tokenizer::Tokenizer;
 use crate::model::gguf::{GgmlType, GgufFile, TensorInfo};
-use crate::model::quant;
+use crate::model::{qdot, quant};
 use anyhow::{bail, Context, Result};
 use memmap2::Mmap;
 use rayon::prelude::*;
 use std::collections::HashSet;
 use std::fs::File;
 use std::path::Path;
+use std::sync::Arc;
 use tracing::{debug, info};
 
 /// How rotary position embeddings pair up the elements of a head.
@@ -54,18 +59,144 @@ pub struct ModelParams {
     /// Number of leading elements of each head that are rotated
     pub rope_dims: usize,
     /// Per-frequency divisors from the model's `rope_freqs.weight` tensor
-    /// (Llama 3.1+ long-context scaling). Empty when the model has none.
+    /// (Llama 3.1+ long-context scaling) or `rope_factors_short.weight`
+    /// (Phi-3 LongRoPE). Empty when the model has none.
     pub rope_freq_factors: Vec<f32>,
+    /// Multiplier on RoPE cos/sin (`rope.scaling.attn_factor`, Phi-3.5)
+    pub rope_attn_factor: f32,
+    /// Architecture-specific parts of the forward pass
+    pub arch_spec: ArchSpec,
 }
 
-/// A 2-D weight matrix stored as a byte range of the model mmap.
+/// Feed-forward gate activation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Activation {
+    /// `silu(gate) * up` — Llama, Qwen, Phi-3
+    SiLU,
+    /// `gelu(gate) * up` with ggml's tanh approximation, evaluated through
+    /// an f16 lookup table exactly as ggml's CPU backend does — Gemma
+    GeluF16,
+}
+
+/// The parts of the forward pass that differ between architectures. All of
+/// it is derived from GGUF metadata the same way llama.cpp derives it.
+#[derive(Debug, Clone)]
+pub struct ArchSpec {
+    /// Token embeddings are multiplied by this (Gemma: `sqrt(n_embd)`)
+    pub embd_scale: Option<f32>,
+    /// Q is multiplied by this after RoPE (Gemma, Phi-3). When `None`,
+    /// attention scores are scaled by `1/sqrt(head_dim)` instead (Llama).
+    pub q_scale: Option<f32>,
+    /// `cap * tanh(score / cap)` on attention scores (Gemma 2)
+    pub attn_softcap: Option<f32>,
+    /// `cap * tanh(logit / cap)` on output logits (Gemma 2)
+    pub final_softcap: Option<f32>,
+    pub activation: Activation,
+    /// RMS norms applied to the attention and FFN outputs before the
+    /// residual add (Gemma 2/3)
+    pub post_norms: bool,
+    /// Sliding-window size for local-attention layers
+    pub swa_window: usize,
+    /// Per layer: whether it uses sliding-window (local) attention. Empty
+    /// when every layer is global.
+    pub swa_layers: Vec<bool>,
+    /// RoPE base and frequency scale of local-attention layers
+    pub rope_base_swa: f32,
+    pub rope_freq_scale_swa: f32,
+}
+
+impl ArchSpec {
+    /// Plain Llama-style decoder.
+    pub fn llama() -> Self {
+        Self {
+            embd_scale: None,
+            q_scale: None,
+            attn_softcap: None,
+            final_softcap: None,
+            activation: Activation::SiLU,
+            post_norms: false,
+            swa_window: 0,
+            swa_layers: Vec::new(),
+            rope_base_swa: 10000.0,
+            rope_freq_scale_swa: 1.0,
+        }
+    }
+
+    fn is_swa(&self, layer: usize) -> bool {
+        self.swa_layers.get(layer).copied().unwrap_or(false)
+    }
+}
+
+/// llama.cpp's `set_swa_pattern(n, dense_first = false)`: in every group of
+/// `n` layers the last one is global, the others use the sliding window.
+/// `n == 0` makes every layer local.
+pub fn swa_pattern(n_layer: usize, period: usize) -> Vec<bool> {
+    (0..n_layer)
+        .map(|il| period == 0 || il % period < period - 1)
+        .collect()
+}
+
+/// First key position visible to a query at `q_pos`. With a sliding window of
+/// `window` positions, key `p` is masked when `q_pos - p >= window` (llama.cpp
+/// `LLAMA_SWA_TYPE_STANDARD`).
+#[inline]
+pub fn attn_window_start(q_pos: usize, window: Option<usize>) -> usize {
+    match window {
+        Some(w) => (q_pos + 1).saturating_sub(w),
+        None => 0,
+    }
+}
+
+/// `cap * tanh(x / cap)`, in ggml's order of operations.
+#[inline]
+pub fn softcap(x: f32, cap: f32) -> f32 {
+    (x * (1.0 / cap)).tanh() * cap
+}
+
+/// ggml's tanh-approximated GELU in f32.
+#[inline]
+fn gelu_f32(x: f32) -> f32 {
+    const GELU_COEF_A: f32 = 0.044715;
+    // Same f32 as ggml's 0.79788456080286535587989211986876f
+    const SQRT_2_OVER_PI: f32 = 0.797_884_6;
+    0.5 * x * (1.0 + (SQRT_2_OVER_PI * x * (1.0 + GELU_COEF_A * x * x)).tanh())
+}
+
+/// ggml CPU `geglu`: GELU through a table indexed by the f16 bits of the
+/// input, holding f16-rounded results; inputs outside (-10, 10) bypass it.
+#[inline]
+pub fn geglu(x: f32, g: f32) -> f32 {
+    use std::sync::OnceLock;
+    static TABLE: OnceLock<Vec<f32>> = OnceLock::new();
+    if x <= -10.0 {
+        0.0
+    } else if x >= 10.0 {
+        x * g
+    } else {
+        let table = TABLE.get_or_init(|| {
+            (0..=u16::MAX)
+                .map(|bits| {
+                    let v = half::f16::from_bits(bits).to_f32();
+                    half::f16::from_f32(gelu_f32(v)).to_f32()
+                })
+                .collect()
+        });
+        table[half::f16::from_f32(x).to_bits() as usize] * g
+    }
+}
+
+/// A 2-D weight matrix stored as a byte range of one of the model's mmaps.
 #[derive(Debug, Clone)]
 struct QMatrix {
     dtype: GgmlType,
+    /// Which file of a split model holds the data (index into `Engine::mmaps`)
+    shard: usize,
     offset: usize,
     rows: usize,
     cols: usize,
     row_bytes: usize,
+    /// LoRA terms `(weight, factor)` added to every product with this matrix
+    lora: Vec<(Arc<LoraWeight>, f32)>,
 }
 
 impl QMatrix {
@@ -89,6 +220,23 @@ impl QMatrix {
         // Enough rows per task that scheduling overhead stays negligible.
         let rows_per_task = (32_768 / cols.max(1)).clamp(1, 256);
 
+        if t == 1 && qdot::supported(self.dtype) {
+            // Fused decode + dot: the row is never written out as f32.
+            let mut sums = Vec::with_capacity(cols / 32);
+            qdot::group_sums(x, &mut sums);
+            let rb = self.row_bytes;
+            out.par_chunks_mut(rows_per_task)
+                .enumerate()
+                .for_each(|(ci, chunk)| {
+                    let r0 = ci * rows_per_task;
+                    for (i, o) in chunk.iter_mut().enumerate() {
+                        let r = r0 + i;
+                        *o = qdot::dot_row(self.dtype, &data[r * rb..(r + 1) * rb], x, &sums);
+                    }
+                });
+            return;
+        }
+
         if t == 1 {
             out.par_chunks_mut(rows_per_task).enumerate().for_each_init(
                 || vec![0.0f32; cols],
@@ -104,22 +252,35 @@ impl QMatrix {
             return;
         }
 
-        // Row-major temp [rows][t], then transpose into [t][rows].
+        // Several tokens: decode a tile of rows to f32 once, multiply it with
+        // all tokens as a small matrix product (temp is [rows][t]), then
+        // transpose into [t][rows]. Runs on its own pool (see gemm_pool).
+        let tile = gemm_tile_rows(rows, cols);
         let mut tmp = vec![0.0f32; rows * t];
-        tmp.par_chunks_mut(rows_per_task * t)
-            .enumerate()
-            .for_each_init(
-                || vec![0.0f32; cols],
-                |scratch, (ci, chunk)| {
-                    let r0 = ci * rows_per_task;
-                    for (i, o) in chunk.chunks_exact_mut(t).enumerate() {
-                        let w = self.row_f32(data, f32_rows, r0 + i, scratch);
-                        for (ti, ot) in o.iter_mut().enumerate() {
-                            *ot = dot(w, &x[ti * cols..(ti + 1) * cols]);
+        qdot::gemm_pool().install(|| {
+            tmp.par_chunks_mut(tile * t).enumerate().for_each_init(
+                Vec::new,
+                |wbuf: &mut Vec<f32>, (ci, chunk)| {
+                    let r0 = ci * tile;
+                    let n = chunk.len() / t;
+                    let w: &[f32] = match f32_rows {
+                        Some(f) => &f[r0 * cols..(r0 + n) * cols],
+                        None => {
+                            wbuf.resize(n * cols, 0.0);
+                            for (i, wr) in wbuf.chunks_exact_mut(cols).enumerate() {
+                                let r = r0 + i;
+                                let b = &data[r * self.row_bytes..(r + 1) * self.row_bytes];
+                                // Types were validated when the model was opened.
+                                quant::dequantize(self.dtype, b, wr)
+                                    .expect("validated tensor type");
+                            }
+                            wbuf
                         }
-                    }
+                    };
+                    qdot::gemm_nt(n, t, cols, w, x, chunk, t);
                 },
-            );
+            )
+        });
         out.par_chunks_mut(rows).enumerate().for_each(|(ti, o)| {
             for (r, v) in o.iter_mut().enumerate() {
                 *v = tmp[r * t + ti];
@@ -153,6 +314,14 @@ impl QMatrix {
         }
         quant::dequantize(self.dtype, self.row(map, r), out)
     }
+}
+
+/// Rows per task when several tokens share each decoded row: about 1 MB of
+/// decoded f32 per tile. Measured on an M3 Max with Accelerate (128 prompt
+/// tokens, 12 threads), this beat both smaller tiles and fewer, larger
+/// matrix products: about 2.3 TFLOPS for an 8192x2048 matrix.
+fn gemm_tile_rows(rows: usize, cols: usize) -> usize {
+    (262_144 / cols.max(1)).clamp(8, rows.max(8))
 }
 
 /// View F32 tensor data as `&[f32]` when the platform and alignment allow it.
@@ -229,12 +398,25 @@ struct LayerWeights {
     /// Per-head RMS norm on Q and K (Qwen3)
     q_norm: Option<Vec<f32>>,
     k_norm: Option<Vec<f32>>,
+    /// Norms on the attention / FFN output before the residual (Gemma 2/3)
+    post_attn_norm: Option<Vec<f32>>,
+    post_ffn_norm: Option<Vec<f32>>,
     ffn_norm: Vec<f32>,
     w_gate: QMatrix,
     w_up: QMatrix,
     w_down: QMatrix,
-    /// Byte range of this layer in the mmap, for paging hints
-    span: (usize, usize),
+    /// Byte ranges `(shard, start, end)` of this layer, for paging hints. A
+    /// layer of a split model can straddle two files.
+    spans: Vec<(usize, usize, usize)>,
+}
+
+impl LayerWeights {
+    fn bytes(&self) -> usize {
+        self.spans
+            .iter()
+            .map(|&(_, lo, hi)| hi.saturating_sub(lo))
+            .sum()
+    }
 }
 
 /// Key/value cache of one conversation.
@@ -283,7 +465,8 @@ pub enum Output {
 
 pub struct Engine {
     gguf: GgufFile,
-    mmap: Mmap,
+    /// One mapping per file (several for a split model)
+    mmaps: Vec<Mmap>,
     params: ModelParams,
     tokenizer: Tokenizer,
     token_embd: QMatrix,
@@ -348,24 +531,69 @@ impl Engine {
     /// Open a model. `memory_budget` (bytes) decides how many layers stay
     /// resident; the rest are streamed from SSD on every pass.
     pub fn open(path: &Path, memory_budget: usize) -> Result<Self> {
+        Self::open_with_lora(path, memory_budget, &[])
+    }
+
+    /// Open a model with LoRA adapters applied (llama.cpp semantics: each
+    /// adapted matrix computes `W x + scale * alpha / rank * B (A x)`).
+    pub fn open_with_lora(
+        path: &Path,
+        memory_budget: usize,
+        adapters: &[LoraAdapter],
+    ) -> Result<Self> {
         init_thread_pool();
         let gguf = GgufFile::open(path)?;
-        let file = File::open(path).context("Failed to open model file")?;
-        // SAFETY: the file is opened read-only and mapped privately; we never
-        // write through the mapping. External truncation of the file while
-        // mapped is outside what this process can guard against.
-        let mmap = unsafe { Mmap::map(&file)? };
-        Self::from_parts(gguf, mmap, memory_budget)
+        let mut mmaps = Vec::with_capacity(gguf.shards.len());
+        for shard in &gguf.shards {
+            let file = File::open(&shard.path)
+                .with_context(|| format!("Failed to open model file {}", shard.path.display()))?;
+            // SAFETY: the file is opened read-only and mapped privately; we
+            // never write through the mapping. External truncation of the
+            // file while mapped is outside what this process can guard against.
+            let mmap = unsafe { Mmap::map(&file)? };
+            if mmap.len() as u64 != shard.file_size {
+                bail!("{} changed while it was being opened", shard.path.display());
+            }
+            mmaps.push(mmap);
+        }
+        Self::from_parts(gguf, mmaps, memory_budget, adapters)
             .with_context(|| format!("Cannot run model {}", path.display()))
     }
 
-    fn from_parts(gguf: GgufFile, mmap: Mmap, memory_budget: usize) -> Result<Self> {
+    fn from_parts(
+        gguf: GgufFile,
+        mmaps: Vec<Mmap>,
+        memory_budget: usize,
+        adapters: &[LoraAdapter],
+    ) -> Result<Self> {
         let arch = gguf.architecture().to_string();
+        for a in adapters {
+            if a.arch != arch {
+                bail!(
+                    "LoRA adapter {} is for architecture '{}', the model is '{}'",
+                    a.path.display(),
+                    a.arch,
+                    arch
+                );
+            }
+        }
+        // (adapter, base tensor) pairs attached so far
+        let mut lora_used: HashSet<(usize, &str)> = HashSet::new();
         let rope_kind = match arch.as_str() {
             "llama" => RopeKind::Norm,
-            "qwen2" | "qwen3" => RopeKind::Neox,
+            "qwen2" | "qwen3" | "gemma2" | "phi3" => RopeKind::Neox,
+            // The forward pass is implemented (see `arch_spec`), but on some
+            // inputs it differs from llama.cpp by up to ~1.7e-2 in
+            // log-probability, more than the verification tolerance; so does
+            // an independent f64 evaluation of the same graph. Refused until
+            // it is verified.
+            "gemma3" => bail!(
+                "model architecture 'gemma3' is not supported yet: its output is \
+                 not yet verified against llama.cpp"
+            ),
             other => bail!(
-                "model architecture '{}' is not supported yet (supported: llama, qwen2, qwen3)",
+                "model architecture '{}' is not supported yet \
+                 (supported: llama, qwen2, qwen3, gemma2, phi3)",
                 other
             ),
         };
@@ -414,9 +642,24 @@ impl Engine {
             Some("linear") => 1.0 / gguf.arch_f32("rope.scaling.factor").unwrap_or(1.0),
             Some(other) => bail!("rope scaling type '{}' is not supported yet", other),
         };
+        let rope_attn_factor = gguf.arch_f32("rope.scaling.attn_factor").unwrap_or(1.0);
+        let rope_base = gguf.arch_f32("rope.freq_base").unwrap_or(10000.0);
+        let arch_spec = arch_spec(
+            &gguf,
+            &arch,
+            n_layer,
+            n_embd,
+            n_head,
+            head_dim,
+            rope_base,
+            rope_freq_scale,
+        )?;
+        let mut n_ctx = gguf.n_ctx() as usize;
 
-        let map: &[u8] = &mmap;
-        let data_offset = gguf.data_offset as usize;
+        // Where a tensor's data lives: its file's mapping and data offset.
+        let loc = |t: &TensorInfo| -> (&[u8], usize) {
+            (&mmaps[t.shard], gguf.shards[t.shard].data_offset as usize)
+        };
         let mut used: HashSet<&str> = HashSet::new();
 
         let mut matrix =
@@ -425,7 +668,10 @@ impl Engine {
                     .find_tensor(name)
                     .ok_or_else(|| anyhow::anyhow!("missing tensor '{}'", name))?;
                 used.insert(t.name.as_str());
-                make_matrix(t, data_offset, map.len(), rows, cols)
+                let (map, data_offset) = loc(t);
+                let mut m = make_matrix(t, data_offset, map.len(), rows, cols)?;
+                attach_lora(&mut m, &t.name, adapters, &mut lora_used)?;
+                Ok(m)
             };
 
         let token_embd = matrix("token_embd.weight", None, Some(n_embd))?;
@@ -443,6 +689,7 @@ impl Engine {
                 .find_tensor(name)
                 .ok_or_else(|| anyhow::anyhow!("missing tensor '{}'", name))?;
             used_vec.insert(t.name.as_str());
+            let (map, data_offset) = loc(t);
             read_vector(t, map, data_offset, len)
         };
         let output_norm = vector("output_norm.weight", n_embd)?;
@@ -464,17 +711,58 @@ impl Engine {
                 }
             };
 
-            let wq = matrix(&p("attn_q.weight"), Some(q_dim), Some(n_embd))?;
-            let wk = matrix(&p("attn_k.weight"), Some(kv_dim), Some(n_embd))?;
-            let wv = matrix(&p("attn_v.weight"), Some(kv_dim), Some(n_embd))?;
+            // Q, K and V are either separate or one fused matrix (Phi-3)
+            // whose rows are [Q; K; V].
+            let (wq, wk, wv) = if has("attn_qkv.weight") {
+                let qkv = matrix(
+                    &p("attn_qkv.weight"),
+                    Some(q_dim + 2 * kv_dim),
+                    Some(n_embd),
+                )?;
+                (
+                    row_range(&qkv, 0, q_dim),
+                    row_range(&qkv, q_dim, kv_dim),
+                    row_range(&qkv, q_dim + kv_dim, kv_dim),
+                )
+            } else {
+                (
+                    matrix(&p("attn_q.weight"), Some(q_dim), Some(n_embd))?,
+                    matrix(&p("attn_k.weight"), Some(kv_dim), Some(n_embd))?,
+                    matrix(&p("attn_v.weight"), Some(kv_dim), Some(n_embd))?,
+                )
+            };
             let wo = matrix(&p("attn_output.weight"), Some(n_embd), Some(q_dim))?;
-            let w_gate = matrix(&p("ffn_gate.weight"), None, Some(n_embd))?;
+            // The gate is either its own matrix or (Phi-3) the first half of
+            // a fused up matrix: ggml's swiglu activates rows [0, n_ff) and
+            // multiplies by rows [n_ff, 2 n_ff).
+            let (w_gate, w_up) = if has("ffn_gate.weight") || arch != "phi3" {
+                let w_gate = matrix(&p("ffn_gate.weight"), None, Some(n_embd))?;
+                let n_ff = w_gate.rows;
+                let w_up = matrix(&p("ffn_up.weight"), Some(n_ff), Some(n_embd))?;
+                (w_gate, w_up)
+            } else {
+                let up = matrix(&p("ffn_up.weight"), None, Some(n_embd))?;
+                if !up.rows.is_multiple_of(2) {
+                    bail!("fused ffn_up of layer {} has an odd number of rows", l);
+                }
+                let n_ff = up.rows / 2;
+                (row_range(&up, 0, n_ff), row_range(&up, n_ff, n_ff))
+            };
             let n_ff = w_gate.rows;
-            let w_up = matrix(&p("ffn_up.weight"), Some(n_ff), Some(n_embd))?;
             let w_down = matrix(&p("ffn_down.weight"), Some(n_embd), Some(n_ff))?;
 
             let attn_norm = vector(&p("attn_norm.weight"), n_embd)?;
             let ffn_norm = vector(&p("ffn_norm.weight"), n_embd)?;
+            // Only architectures that apply post-norms load them; anywhere
+            // else they stay unused and the model is refused below.
+            let (post_attn_norm, post_ffn_norm) = if arch_spec.post_norms {
+                (
+                    Some(vector(&p("post_attention_norm.weight"), n_embd)?),
+                    Some(vector(&p("post_ffw_norm.weight"), n_embd)?),
+                )
+            } else {
+                (None, None)
+            };
             let bq = opt_vec(&mut vector, "attn_q.bias", q_dim)?;
             let bk = opt_vec(&mut vector, "attn_k.bias", kv_dim)?;
             let bv = opt_vec(&mut vector, "attn_v.bias", kv_dim)?;
@@ -483,12 +771,17 @@ impl Engine {
             let k_norm = opt_vec(&mut vector, "attn_k_norm.weight", head_dim)?;
 
             let prefix = format!("blk.{}.", l);
-            let mut lo = usize::MAX;
-            let mut hi = 0usize;
+            let mut spans: Vec<(usize, usize, usize)> = Vec::new();
             for t in gguf.tensors.iter().filter(|t| t.name.starts_with(&prefix)) {
-                let s = data_offset + t.offset as usize;
-                lo = lo.min(s);
-                hi = hi.max(s + t.size_bytes as usize);
+                let s = loc(t).1 + t.offset as usize;
+                let e = s + t.size_bytes as usize;
+                match spans.iter_mut().find(|sp| sp.0 == t.shard) {
+                    Some(sp) => {
+                        sp.1 = sp.1.min(s);
+                        sp.2 = sp.2.max(e);
+                    }
+                    None => spans.push((t.shard, s, e)),
+                }
             }
 
             layers.push(LayerWeights {
@@ -503,25 +796,79 @@ impl Engine {
                 bo,
                 q_norm,
                 k_norm,
+                post_attn_norm,
+                post_ffn_norm,
                 ffn_norm,
                 w_gate,
                 w_up,
                 w_down,
-                span: (lo, hi),
+                spans,
             });
         }
 
-        // Llama 3.1+ stores per-frequency RoPE divisors as a tensor.
-        let rope_freq_factors = match gguf.find_tensor("rope_freqs.weight") {
-            Some(t) => {
-                let f = read_vector(t, map, data_offset, rope_dims / 2)?;
-                if f.iter().any(|x| !x.is_finite() || *x <= 0.0) {
-                    bail!("rope_freqs.weight contains non-positive or non-finite factors");
-                }
-                f
+        // Per-frequency RoPE divisors: Llama 3.1+ stores one set
+        // (`rope_freqs`). Phi-3 LongRoPE stores a short and a long set;
+        // llama.cpp uses the long one only when the context is longer than
+        // `rope.scaling.original_context_length`, so the context is capped
+        // there and the short set is used.
+        let read_factors = |name: &str| -> Result<Option<Vec<f32>>> {
+            let Some(t) = gguf.find_tensor(name) else {
+                return Ok(None);
+            };
+            let (map, data_offset) = loc(t);
+            let f = read_vector(t, map, data_offset, rope_dims / 2)?;
+            if f.iter().any(|x| !x.is_finite() || *x <= 0.0) {
+                bail!("{} contains non-positive or non-finite factors", name);
             }
-            None => Vec::new(),
+            Ok(Some(f))
         };
+        let mut rope_tensors = vec!["rope_freqs.weight"];
+        let rope_freq_factors = if let Some(f) = read_factors("rope_freqs.weight")? {
+            f
+        } else if let Some(short) = read_factors("rope_factors_short.weight")? {
+            if arch != "phi3" {
+                bail!("rope_factors_short.weight is only supported for phi3 models");
+            }
+            read_factors("rope_factors_long.weight")?
+                .context("model has rope_factors_short.weight but no rope_factors_long.weight")?;
+            let orig = gguf
+                .arch_usize("rope.scaling.original_context_length")
+                .context("LongRoPE model without rope.scaling.original_context_length")?;
+            if orig < n_ctx {
+                info!(
+                    "context limited to {} tokens (the long-context RoPE factors of this \
+                     model are not supported)",
+                    orig
+                );
+                n_ctx = orig;
+            }
+            rope_tensors.extend(["rope_factors_short.weight", "rope_factors_long.weight"]);
+            short
+        } else {
+            Vec::new()
+        };
+
+        // Every adapter matrix must have found its base matrix.
+        for (ai, a) in adapters.iter().enumerate() {
+            for name in a.weights.keys() {
+                if !lora_used.contains(&(ai, name.as_str())) {
+                    if gguf.find_tensor(name).is_some() {
+                        bail!(
+                            "LoRA adapter {} modifies '{}', which this engine does not \
+                             apply adapters to",
+                            a.path.display(),
+                            name
+                        );
+                    }
+                    bail!(
+                        "LoRA tensor '{}' of {} does not exist in the base model \
+                         (wrong base model?)",
+                        name,
+                        a.path.display()
+                    );
+                }
+            }
+        }
 
         // Refuse to run when the file has tensors this engine does not apply:
         // ignoring them would produce plausible-looking but wrong output.
@@ -530,7 +877,7 @@ impl Engine {
             .iter()
             .map(|t| t.name.as_str())
             .filter(|n| !used.contains(n) && !used_vec.contains(n))
-            .filter(|n| *n != "rope_freqs.weight")
+            .filter(|n| !rope_tensors.contains(n))
             .collect();
         if !unused.is_empty() {
             bail!(
@@ -557,22 +904,24 @@ impl Engine {
             n_head,
             n_head_kv,
             head_dim,
-            n_ctx: gguf.n_ctx() as usize,
+            n_ctx,
             n_vocab,
             norm_eps: gguf
                 .arch_f32("attention.layer_norm_rms_epsilon")
                 .unwrap_or(1e-5),
             rope_kind,
-            rope_base: gguf.arch_f32("rope.freq_base").unwrap_or(10000.0),
+            rope_base,
             rope_freq_scale,
             rope_dims,
             rope_freq_factors,
+            rope_attn_factor,
+            arch_spec,
         };
 
         // Residency plan: the embedding/output tables are always needed, then
         // as many leading layers as fit the budget are pinned.
         let fixed = token_embd.rows * token_embd.row_bytes
-            + if output.offset == token_embd.offset {
+            + if (output.shard, output.offset) == (token_embd.shard, token_embd.offset) {
                 0
             } else {
                 output.rows * output.row_bytes
@@ -580,7 +929,7 @@ impl Engine {
         let mut remaining = memory_budget.saturating_sub(fixed);
         let mut n_pinned = 0;
         for layer in &layers {
-            let size = layer.span.1.saturating_sub(layer.span.0);
+            let size = layer.bytes();
             if size > remaining {
                 break;
             }
@@ -607,7 +956,7 @@ impl Engine {
 
         Ok(Self {
             gguf,
-            mmap,
+            mmaps,
             params,
             tokenizer,
             token_embd,
@@ -639,8 +988,22 @@ impl Engine {
     pub fn streamed_bytes_per_pass(&self) -> usize {
         self.layers[self.n_pinned..]
             .iter()
-            .map(|l| l.span.1.saturating_sub(l.span.0))
+            .map(LayerWeights::bytes)
             .sum()
+    }
+
+    /// The mapped file holding a matrix.
+    fn map_of(&self, m: &QMatrix) -> &[u8] {
+        &self.mmaps[m.shard]
+    }
+
+    /// `out = m · x` for `t` input vectors. Every weight-matrix product of
+    /// the forward pass goes through here.
+    fn mm(&self, m: &QMatrix, x: &[f32], t: usize, out: &mut [f32]) {
+        m.matmul(self.map_of(m), x, t, out);
+        for (w, factor) in &m.lora {
+            w.apply(*factor, x, t, out);
+        }
     }
 
     pub fn new_session(&self) -> Session {
@@ -667,20 +1030,20 @@ impl Engine {
     /// Advise the OS about a layer's pages.
     fn advise(&self, layer: usize, advice: libc::c_int) {
         #[cfg(unix)]
-        {
-            let (lo, hi) = self.layers[layer].span;
-            if hi <= lo || hi > self.mmap.len() {
-                return;
+        for &(shard, lo, hi) in &self.layers[layer].spans {
+            let mmap = &self.mmaps[shard];
+            if hi <= lo || hi > mmap.len() {
+                continue;
             }
             // madvise needs a page-aligned start.
             // SAFETY: sysconf has no preconditions.
             let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as usize;
             let start = lo / page * page;
-            // SAFETY: [start, hi) lies inside the live mapping (checked above)
-            // and the advice values used here never invalidate the mapping.
+            // SAFETY: [start, hi) lies inside this live mapping (checked
+            // above) and the advice values used here never invalidate it.
             unsafe {
                 libc::madvise(
-                    self.mmap.as_ptr().add(start) as *mut libc::c_void,
+                    mmap.as_ptr().add(start) as *mut libc::c_void,
                     hi - start,
                     advice,
                 );
@@ -735,7 +1098,6 @@ impl Engine {
         output: Output,
     ) -> Result<Vec<f32>> {
         let p = &self.params;
-        let map: &[u8] = &self.mmap;
         let t = tokens.len();
         let n_embd = p.n_embd;
         let head_dim = p.head_dim;
@@ -749,12 +1111,43 @@ impl Engine {
         let mut x = vec![0.0f32; t * n_embd];
         for (ti, &tok) in tokens.iter().enumerate() {
             self.token_embd
-                .read_row(map, tok as usize, &mut x[ti * n_embd..(ti + 1) * n_embd])
+                .read_row(
+                    self.map_of(&self.token_embd),
+                    tok as usize,
+                    &mut x[ti * n_embd..(ti + 1) * n_embd],
+                )
                 .with_context(|| format!("invalid token id {}", tok))?;
         }
 
-        let rope = RopeTable::new(p, pos0, t);
-        let attn_scale = 1.0 / (head_dim as f32).sqrt();
+        let spec = &p.arch_spec;
+        if let Some(s) = spec.embd_scale {
+            x.iter_mut().for_each(|v| *v *= s);
+        }
+
+        let rope = RopeTable::new(
+            p,
+            p.rope_base,
+            p.rope_freq_scale,
+            &p.rope_freq_factors,
+            pos0,
+            t,
+        );
+        // Local-attention layers may rotate with a different base (Gemma 3).
+        let rope_swa = (!spec.swa_layers.is_empty()).then(|| {
+            RopeTable::new(
+                p,
+                spec.rope_base_swa,
+                spec.rope_freq_scale_swa,
+                &p.rope_freq_factors,
+                pos0,
+                t,
+            )
+        });
+        // Models that pre-scale Q (Gemma, Phi-3) use a score scale of 1.
+        let attn_scale = match spec.q_scale {
+            Some(_) => 1.0,
+            None => 1.0 / (head_dim as f32).sqrt(),
+        };
 
         let mut xn = vec![0.0f32; t * n_embd];
         let mut q = vec![0.0f32; t * q_dim];
@@ -777,9 +1170,9 @@ impl Engine {
             xn.par_chunks_mut(n_embd)
                 .for_each(|c| rms_norm(c, &layer.attn_norm, p.norm_eps));
 
-            layer.wq.matmul(map, &xn, t, &mut q);
-            layer.wk.matmul(map, &xn, t, &mut k);
-            layer.wv.matmul(map, &xn, t, &mut v);
+            self.mm(&layer.wq, &xn, t, &mut q);
+            self.mm(&layer.wk, &xn, t, &mut k);
+            self.mm(&layer.wv, &xn, t, &mut v);
             add_bias(&mut q, layer.bq.as_deref());
             add_bias(&mut k, layer.bk.as_deref());
             add_bias(&mut v, layer.bv.as_deref());
@@ -793,6 +1186,12 @@ impl Engine {
                     .for_each(|h| rms_norm(h, w, p.norm_eps));
             }
 
+            let is_swa = spec.is_swa(li);
+            let rope = match (&rope_swa, is_swa) {
+                (Some(r), true) => r,
+                _ => &rope,
+            };
+            let window = is_swa.then_some(spec.swa_window);
             for ti in 0..t {
                 for h in q[ti * q_dim..(ti + 1) * q_dim].chunks_exact_mut(head_dim) {
                     rope.apply(h, ti);
@@ -801,13 +1200,19 @@ impl Engine {
                     rope.apply(h, ti);
                 }
             }
+            if let Some(s) = spec.q_scale {
+                q.iter_mut().for_each(|v| *v *= s);
+            }
 
             session.keys[li].extend_from_slice(&k);
             session.values[li].extend_from_slice(&v);
             let keys = &session.keys[li];
             let values = &session.values[li];
 
-            // One task per (token, head). Token `ti` sees positions 0..=pos0+ti.
+            // One task per (token, head). Token `ti` sees positions
+            // first..=pos0+ti, where `first` is 0 unless the layer uses a
+            // sliding window.
+            let cap = spec.attn_softcap;
             attn.par_chunks_mut(head_dim).enumerate().for_each_init(
                 Vec::new,
                 |scores: &mut Vec<f32>, (idx, out)| {
@@ -815,13 +1220,18 @@ impl Engine {
                     let h = idx % p.n_head;
                     let kvh = h / group;
                     let n_pos = pos0 + ti + 1;
+                    let first = attn_window_start(pos0 + ti, window);
                     let qh = &q[ti * q_dim + h * head_dim..ti * q_dim + (h + 1) * head_dim];
 
                     scores.clear();
                     let mut max = f32::NEG_INFINITY;
-                    for pos in 0..n_pos {
+                    for pos in first..n_pos {
                         let o = pos * kv_dim + kvh * head_dim;
-                        let s = dot(qh, &keys[o..o + head_dim]) * attn_scale;
+                        let mut s = dot(qh, &keys[o..o + head_dim]);
+                        if let Some(c) = cap {
+                            s = softcap(s, c);
+                        }
+                        s *= attn_scale;
                         max = max.max(s);
                         scores.push(s);
                     }
@@ -832,20 +1242,24 @@ impl Engine {
                     }
                     let inv = 1.0 / sum;
                     out.fill(0.0);
-                    for (pos, &w) in scores.iter().enumerate() {
-                        let o = pos * kv_dim + kvh * head_dim;
+                    for (i, &w) in scores.iter().enumerate() {
+                        let o = (first + i) * kv_dim + kvh * head_dim;
                         axpy(out, w * inv, &values[o..o + head_dim]);
                     }
                 },
             );
 
-            layer.wo.matmul(map, &attn, t, &mut proj);
+            self.mm(&layer.wo, &attn, t, &mut proj);
             add_bias(&mut proj, layer.bo.as_deref());
+            if let Some(w) = &layer.post_attn_norm {
+                proj.par_chunks_mut(n_embd)
+                    .for_each(|c| rms_norm(c, w, p.norm_eps));
+            }
             for (xi, pi) in x.iter_mut().zip(proj.iter()) {
                 *xi += pi;
             }
 
-            // ---- feed-forward (SwiGLU) ----
+            // ---- feed-forward (gated: SwiGLU or GeGLU) ----
             xn.copy_from_slice(&x);
             xn.par_chunks_mut(n_embd)
                 .for_each(|c| rms_norm(c, &layer.ffn_norm, p.norm_eps));
@@ -853,12 +1267,25 @@ impl Engine {
             let n_ff = layer.w_gate.rows;
             let mut gate = vec![0.0f32; t * n_ff];
             let mut up = vec![0.0f32; t * n_ff];
-            layer.w_gate.matmul(map, &xn, t, &mut gate);
-            layer.w_up.matmul(map, &xn, t, &mut up);
-            for (g, u) in gate.iter_mut().zip(up.iter()) {
-                *g = silu(*g) * u;
+            self.mm(&layer.w_gate, &xn, t, &mut gate);
+            self.mm(&layer.w_up, &xn, t, &mut up);
+            match spec.activation {
+                Activation::SiLU => {
+                    for (g, u) in gate.iter_mut().zip(up.iter()) {
+                        *g = silu(*g) * u;
+                    }
+                }
+                Activation::GeluF16 => {
+                    for (g, u) in gate.iter_mut().zip(up.iter()) {
+                        *g = geglu(*g, *u);
+                    }
+                }
             }
-            layer.w_down.matmul(map, &gate, t, &mut proj);
+            self.mm(&layer.w_down, &gate, t, &mut proj);
+            if let Some(w) = &layer.post_ffn_norm {
+                proj.par_chunks_mut(n_embd)
+                    .for_each(|c| rms_norm(c, w, p.norm_eps));
+            }
             for (xi, pi) in x.iter_mut().zip(proj.iter()) {
                 *xi += pi;
             }
@@ -883,18 +1310,119 @@ impl Engine {
                 let mut h = x[(t - 1) * n_embd..].to_vec();
                 rms_norm(&mut h, &self.output_norm, p.norm_eps);
                 let mut logits = vec![0.0f32; p.n_vocab];
-                self.output.matmul(map, &h, 1, &mut logits);
+                self.mm(&self.output, &h, 1, &mut logits);
+                apply_final_softcap(&mut logits, spec.final_softcap);
                 Ok(logits)
             }
             Output::AllLogits => {
                 x.par_chunks_mut(n_embd)
                     .for_each(|c| rms_norm(c, &self.output_norm, p.norm_eps));
                 let mut logits = vec![0.0f32; t * p.n_vocab];
-                self.output.matmul(map, &x, t, &mut logits);
+                self.mm(&self.output, &x, t, &mut logits);
+                apply_final_softcap(&mut logits, spec.final_softcap);
                 Ok(logits)
             }
         }
     }
+}
+
+fn apply_final_softcap(logits: &mut [f32], cap: Option<f32>) {
+    if let Some(c) = cap {
+        logits.par_iter_mut().for_each(|v| *v = softcap(*v, c));
+    }
+}
+
+/// Rows `[r0, r0 + n)` of a matrix, as a matrix of its own (used to split
+/// fused QKV and gate/up tensors without copying).
+fn row_range(m: &QMatrix, r0: usize, n: usize) -> QMatrix {
+    debug_assert!(r0 + n <= m.rows);
+    let mut s = m.clone();
+    s.offset += r0 * m.row_bytes;
+    s.rows = n;
+    s
+}
+
+/// Read the architecture-specific settings from metadata, mirroring
+/// llama.cpp's `load_arch_hparams` for each architecture.
+#[allow(clippy::too_many_arguments)]
+fn arch_spec(
+    gguf: &GgufFile,
+    arch: &str,
+    n_layer: usize,
+    n_embd: usize,
+    n_head: usize,
+    head_dim: usize,
+    rope_base: f32,
+    rope_freq_scale: f32,
+) -> Result<ArchSpec> {
+    let mut s = ArchSpec::llama();
+    // Gemma 2/3 use 1/sqrt(n_embd / n_head) for the 27B model and
+    // 1/sqrt(head_dim) otherwise; llama.cpp picks by layer count.
+    let gemma_q_scale = |is_27b: bool| {
+        if is_27b {
+            1.0 / ((n_embd / n_head) as f32).sqrt()
+        } else {
+            1.0 / (head_dim as f32).sqrt()
+        }
+    };
+    let swa_period = |default: usize| -> Result<usize> {
+        let key = format!("{}.attention.sliding_window_pattern", arch);
+        match gguf.metadata.get(&key) {
+            None => Ok(default),
+            Some(v) => v
+                .as_u32()
+                .map(|n| n as usize)
+                .with_context(|| format!("unsupported form of {}", key)),
+        }
+    };
+    match arch {
+        "llama" | "qwen2" | "qwen3" => {}
+        "phi3" => {
+            // llama.cpp disables Phi-3's sliding window (see its
+            // load_arch_hparams), so it is ignored here as well.
+            s.q_scale = Some(1.0 / (head_dim as f32).sqrt());
+        }
+        "gemma2" => {
+            s.embd_scale = Some((n_embd as f32).sqrt());
+            s.q_scale = Some(gemma_q_scale(n_layer == 46));
+            s.activation = Activation::GeluF16;
+            s.post_norms = true;
+            s.attn_softcap = Some(gguf.arch_f32("attn_logit_softcapping").unwrap_or(50.0));
+            s.final_softcap = Some(gguf.arch_f32("final_logit_softcapping").unwrap_or(30.0));
+            s.swa_window = gguf.arch_usize("attention.sliding_window").unwrap_or(4096);
+            if s.swa_window == 0 {
+                bail!("gemma2 model with a sliding window of 0");
+            }
+            s.swa_layers = swa_pattern(n_layer, swa_period(2)?);
+            s.rope_base_swa = gguf.arch_f32("rope.freq_base_swa").unwrap_or(rope_base);
+            s.rope_freq_scale_swa = rope_freq_scale;
+        }
+        "gemma3" => {
+            s.embd_scale = Some((n_embd as f32).sqrt());
+            s.q_scale = Some(gemma_q_scale(n_layer == 62));
+            s.activation = Activation::GeluF16;
+            s.post_norms = true;
+            s.final_softcap = gguf
+                .arch_f32("final_logit_softcapping")
+                .filter(|&c| c != 0.0);
+            if let Some(w) = gguf
+                .arch_usize("attention.sliding_window")
+                .filter(|&w| w > 0)
+            {
+                s.swa_window = w;
+                s.swa_layers = swa_pattern(n_layer, swa_period(6)?);
+                s.rope_base_swa = gguf.arch_f32("rope.freq_base_swa").unwrap_or(10000.0);
+                s.rope_freq_scale_swa = 1.0;
+            }
+        }
+        other => bail!("no architecture description for '{}'", other),
+    }
+    for cap in [s.attn_softcap, s.final_softcap].into_iter().flatten() {
+        if !(cap.is_finite() && cap > 0.0) {
+            bail!("invalid logit soft-capping value {}", cap);
+        }
+    }
+    Ok(s)
 }
 
 fn add_bias(x: &mut [f32], bias: Option<&[f32]>) {
@@ -916,19 +1444,27 @@ struct RopeTable {
 }
 
 impl RopeTable {
-    fn new(p: &ModelParams, pos0: usize, t: usize) -> Self {
+    fn new(
+        p: &ModelParams,
+        base: f32,
+        freq_scale: f32,
+        freq_factors: &[f32],
+        pos0: usize,
+        t: usize,
+    ) -> Self {
         let half = p.rope_dims / 2;
         // Same recurrence as ggml (`theta *= theta_scale` in f32), so angles
         // match the reference bit-for-bit.
-        let theta_scale = p.rope_base.powf(-2.0 / p.rope_dims as f32);
+        let theta_scale = base.powf(-2.0 / p.rope_dims as f32);
+        let mscale = p.rope_attn_factor;
         let mut cos_sin = Vec::with_capacity(t * half);
         for ti in 0..t {
             let mut theta = (pos0 + ti) as f32;
             for i in 0..half {
                 // (theta / factor) * scale, in ggml's order of operations
-                let ff = p.rope_freq_factors.get(i).copied().unwrap_or(1.0);
-                let a = theta / ff * p.rope_freq_scale;
-                cos_sin.push((a.cos(), a.sin()));
+                let ff = freq_factors.get(i).copied().unwrap_or(1.0);
+                let a = freq_scale * (theta / ff);
+                cos_sin.push((a.cos() * mscale, a.sin() * mscale));
                 theta *= theta_scale;
             }
         }
@@ -1017,11 +1553,50 @@ fn make_matrix(
     }
     Ok(QMatrix {
         dtype: t.dtype,
+        shard: t.shard,
         offset: start,
         rows: r,
         cols: c,
         row_bytes,
+        lora: Vec::new(),
     })
+}
+
+/// Attach the LoRA terms of every adapter that targets `name` to `m`,
+/// checking shapes like llama.cpp does.
+fn attach_lora<'a>(
+    m: &mut QMatrix,
+    name: &'a str,
+    adapters: &[LoraAdapter],
+    used: &mut HashSet<(usize, &'a str)>,
+) -> Result<()> {
+    for (ai, a) in adapters.iter().enumerate() {
+        let Some(w) = a.weights.get(name) else {
+            continue;
+        };
+        if name == "token_embd.weight" {
+            // llama.cpp applies embedding adapters through a separate lookup
+            // path with a transposed layout; not implemented here.
+            bail!(
+                "LoRA adapter {}: adapters for token_embd.weight are not supported",
+                a.path.display()
+            );
+        }
+        if w.n_in != m.cols || w.n_out != m.rows {
+            bail!(
+                "LoRA adapter {}: tensor '{}' has incorrect shape (adapter {}x{}, model {}x{})",
+                a.path.display(),
+                name,
+                w.n_out,
+                w.n_in,
+                m.rows,
+                m.cols
+            );
+        }
+        m.lora.push((w.clone(), w.factor(a.alpha, a.scale)));
+        used.insert((ai, name));
+    }
+    Ok(())
 }
 
 fn read_vector(t: &TensorInfo, map: &[u8], data_offset: usize, len: usize) -> Result<Vec<f32>> {
@@ -1063,8 +1638,10 @@ mod tests {
             rope_freq_scale: 1.0,
             rope_dims: 4,
             rope_freq_factors: Vec::new(),
+            rope_attn_factor: 1.0,
+            arch_spec: ArchSpec::llama(),
         };
-        let table = RopeTable::new(&p, 0, 2);
+        let table = RopeTable::new(&p, p.rope_base, 1.0, &[], 0, 2);
         let mut h = [1.0f32, 2.0, 3.0, 4.0];
         table.apply(&mut h, 0);
         assert_eq!(h, [1.0, 2.0, 3.0, 4.0]);
@@ -1092,17 +1669,103 @@ mod tests {
             rope_freq_scale: 1.0,
             rope_dims: 4,
             rope_freq_factors: Vec::new(),
+            rope_attn_factor: 1.0,
+            arch_spec: ArchSpec::llama(),
         };
         let mut h = [1.0f32, 0.0, 0.0, 0.0];
-        RopeTable::new(&p, 1, 1).apply(&mut h, 0);
+        RopeTable::new(&p, p.rope_base, 1.0, &[], 1, 1).apply(&mut h, 0);
         // Element 0 pairs with element 2, not element 1.
         assert!((h[0] - 1.0f32.cos()).abs() < 1e-6);
         assert_eq!(h[1], 0.0);
         assert!((h[2] - 1.0f32.sin()).abs() < 1e-6);
         p.rope_kind = RopeKind::Norm;
         let mut h = [1.0f32, 0.0, 0.0, 0.0];
-        RopeTable::new(&p, 1, 1).apply(&mut h, 0);
+        RopeTable::new(&p, p.rope_base, 1.0, &[], 1, 1).apply(&mut h, 0);
         assert!((h[1] - 1.0f32.sin()).abs() < 1e-6);
+    }
+
+    #[test]
+    fn swa_pattern_marks_every_nth_layer_global() {
+        // Gemma 3: period 6, layers 5 and 11 are global.
+        let p = swa_pattern(12, 6);
+        let global: Vec<usize> = (0..12).filter(|&i| !p[i]).collect();
+        assert_eq!(global, vec![5, 11]);
+        // Gemma 2: period 2, odd layers are global.
+        assert_eq!(swa_pattern(4, 2), vec![true, false, true, false]);
+        // Period 1: no local layers; period 0: all local.
+        assert_eq!(swa_pattern(3, 1), vec![false; 3]);
+        assert_eq!(swa_pattern(3, 0), vec![true; 3]);
+    }
+
+    #[test]
+    fn sliding_window_masks_keys_at_distance_window() {
+        // Without a window every earlier position is visible.
+        assert_eq!(attn_window_start(100, None), 0);
+        // Key p is masked when q - p >= window: with window 4, query 10 sees
+        // keys 7..=10.
+        assert_eq!(attn_window_start(10, Some(4)), 7);
+        assert_eq!(attn_window_start(3, Some(4)), 0);
+        assert_eq!(attn_window_start(4, Some(4)), 1);
+        // A query always sees at least itself.
+        assert_eq!(attn_window_start(9, Some(1)), 9);
+    }
+
+    #[test]
+    fn softcap_bounds_values() {
+        assert_eq!(softcap(0.0, 30.0), 0.0);
+        assert!((softcap(1.0, 50.0) - 50.0 * (1.0f32 / 50.0).tanh()).abs() < 1e-6);
+        assert!(softcap(1e6, 30.0) <= 30.0);
+        assert!(softcap(-1e6, 30.0) >= -30.0);
+        // Near zero it is (almost) the identity.
+        assert!((softcap(0.01, 30.0) - 0.01).abs() < 1e-7);
+    }
+
+    #[test]
+    fn geglu_matches_ggml_table_semantics() {
+        // Outside (-10, 10) the table is bypassed.
+        assert_eq!(geglu(-10.0, 3.0), 0.0);
+        assert_eq!(geglu(-50.0, 3.0), 0.0);
+        assert_eq!(geglu(10.0, 0.5), 5.0);
+        assert_eq!(geglu(0.0, 7.0), 0.0);
+        // Inside, the result is gelu(f16(x)) rounded to f16, times g.
+        for &x in &[-3.7f32, -0.3, 0.1234, 1.0, 2.5, 9.99] {
+            let xh = half::f16::from_f32(x).to_f32();
+            let expect = half::f16::from_f32(gelu_f32(xh)).to_f32() * 2.0;
+            assert_eq!(geglu(x, 2.0), expect);
+            // and close to the exact tanh-GELU
+            assert!((geglu(x, 1.0) - gelu_f32(x)).abs() < 1e-2 * x.abs().max(1.0));
+        }
+        assert!((gelu_f32(1.0) - 0.841_192).abs() < 1e-5);
+    }
+
+    #[test]
+    fn rope_attn_factor_scales_rotation() {
+        let mut p = ModelParams {
+            arch: "phi3".into(),
+            n_layer: 1,
+            n_embd: 4,
+            n_head: 1,
+            n_head_kv: 1,
+            head_dim: 4,
+            n_ctx: 8,
+            n_vocab: 4,
+            norm_eps: 1e-5,
+            rope_kind: RopeKind::Neox,
+            rope_base: 10000.0,
+            rope_freq_scale: 1.0,
+            rope_dims: 4,
+            rope_freq_factors: Vec::new(),
+            rope_attn_factor: 2.0,
+            arch_spec: ArchSpec::llama(),
+        };
+        let mut h = [1.0f32, 0.0, 0.0, 0.0];
+        RopeTable::new(&p, p.rope_base, 1.0, &[], 0, 1).apply(&mut h, 0);
+        assert_eq!(h, [2.0, 0.0, 0.0, 0.0]);
+        // Frequency factors divide the angle.
+        p.rope_attn_factor = 1.0;
+        let mut h = [1.0f32, 0.0, 0.0, 0.0];
+        RopeTable::new(&p, p.rope_base, 1.0, &[2.0, 1.0], 1, 1).apply(&mut h, 0);
+        assert!((h[0] - 0.5f32.cos()).abs() < 1e-6);
     }
 
     #[test]

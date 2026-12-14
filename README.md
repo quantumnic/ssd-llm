@@ -10,13 +10,16 @@ APIs, so existing clients work against it.
 
 Its output is checked against llama.cpp: for every supported architecture and
 quantization format, the token probabilities match the reference to within
-0.001 in log-probability (see [Correctness](#correctness)).
+0.003 in log-probability (see [Correctness](#correctness)).
 
 ## What to expect
 
-- **Models that fit in RAM** run on the CPU at roughly a third of llama.cpp's
-  CPU speed today (measured numbers in [BENCHMARKS.md](BENCHMARKS.md)). If your
-  model fits in memory and you only want speed, llama.cpp is faster.
+- **Models that fit in RAM** run on the CPU. On macOS, prompt processing is
+  faster than llama.cpp's CPU backend (it uses Apple's Accelerate
+  framework); token-by-token generation is still slower than llama.cpp's,
+  roughly half its CPU speed or less (measured numbers in
+  [BENCHMARKS.md](BENCHMARKS.md)). If your model fits in memory and you only
+  want generation speed, llama.cpp is faster.
 - **Models that do not fit in RAM** still run. Speed is then bounded by how
   fast the SSD can deliver the streamed layers: a dense model reads its
   streamed weights once per generated token, so a 40 GB model on a 16 GB Mac
@@ -24,7 +27,39 @@ quantization format, the token probabilities match the reference to within
   not for chat.
 - The GPU is not used for inference yet (see [Status](#status)).
 
-## Installation
+## Install
+
+### Prebuilt binaries
+
+When a version is released, the [Releases page](https://github.com/quantumnic/ssd-llm/releases)
+is meant to carry `ssd-llm-<version>-<target>.tar.gz` archives (binary, README,
+LICENSE) plus a `.sha256` file each, for `aarch64-apple-darwin`,
+`x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu`. The release
+workflow is in `.github/workflows/release.yml`; check the Releases page to see
+whether a release has been published yet.
+
+```bash
+shasum -a 256 -c ssd-llm-<version>-<target>.tar.gz.sha256
+tar -xzf ssd-llm-<version>-<target>.tar.gz
+./ssd-llm-<version>-<target>/ssd-llm --version
+```
+
+The macOS binaries are **not code-signed or notarized**, so Gatekeeper blocks
+a downloaded binary at first launch. Either remove the quarantine flag
+(`xattr -d com.apple.quarantine ssd-llm`) or build from source, which produces
+a binary that runs without any warning.
+
+### Homebrew
+
+There is no published tap. The repository carries a formula that builds the
+tagged source with cargo; once a release tag exists and its `sha256` has been
+filled in (see the comment in the file), install it from a checkout:
+
+```bash
+brew install --formula ./packaging/homebrew/ssd-llm.rb
+```
+
+### From source
 
 You need [Rust](https://www.rust-lang.org/tools/install):
 
@@ -67,6 +102,12 @@ ssd-llm perplexity model.gguf text.txt
 
 # Model metadata
 ssd-llm info model.gguf
+
+# Apply a LoRA adapter (llama.cpp GGUF format) to run, chat or serve
+ssd-llm run model.gguf --lora adapter.gguf --lora-scale 1.0 --prompt "Hello"
+
+# A split model: pass the first part, the others are found next to it
+ssd-llm run model-00001-of-00003.gguf --prompt "Hello"
 ```
 
 Logs go to stderr; stdout carries only the generated text.
@@ -126,18 +167,62 @@ How the server behaves:
   its output is parsed afterwards; output is not constrained to a schema. Use
   `grammar` when you need a guarantee.
 
+### Configuration file
+
+`ssd-llm serve` reads `ssd-llm.toml` from the current directory, else
+`~/.config/ssd-llm/ssd-llm.toml`; `$SSD_LLM_CONFIG` names a file explicitly.
+`ssd-llm config --init` writes a template. For `serve`, these keys are used
+and command-line flags override them:
+
+```toml
+[model]
+path = "/Users/you/models/model.gguf"   # used when no model argument is given
+memory_budget = "8G"
+
+[server]
+host = "127.0.0.1"
+port = 11434
+```
+
+With that file in place, `ssd-llm serve` needs no arguments. Use an absolute
+`path`: a relative one is resolved against the directory the server starts in.
+
+Other keys (`[inference]`, `[paths]`, `draft_model`) are parsed and shown by
+`ssd-llm config`, but `run`, `chat` and `serve` do not read them; sampling
+settings come from command-line flags or from each API request.
+
+## Run as a service
+
+These files are provided in `packaging/`; nothing is installed for you.
+
+- **macOS, launchd:** `packaging/launchd/com.ssd-llm.server.plist` is a user
+  LaunchAgent that runs `ssd-llm serve <model> --port 11434`, logs to
+  `~/Library/Logs/ssd-llm.log` and restarts after a crash. Edit the paths, then
+  follow [packaging/launchd/README.md](packaging/launchd/README.md).
+- **Linux, systemd:** `packaging/systemd/ssd-llm.service` is a user unit
+  (`systemctl --user enable --now ssd-llm`; logs via `journalctl --user -u ssd-llm`).
+  The install steps are at the top of the file.
+- **Homebrew:** the formula in `packaging/homebrew/` defines a service, so
+  `brew services start ssd-llm` runs `ssd-llm serve` with the model taken from
+  the config file above (`~/.config/ssd-llm/ssd-llm.toml`).
+
+The server has no authentication; keep `host` at `127.0.0.1` unless the
+network is trusted.
+
 ## Supported models
 
 | | |
 |---|---|
-| **Architectures** | `llama` (Llama 2/3, TinyLlama, SmolLM, Mistral-style), `qwen2`, `qwen3` |
-| **Quantization** | F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q8_1, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ4_XS |
-| **Tokenizers** | SentencePiece and byte-level BPE (GPT-2, Llama 3, Qwen, SmolLM pre-tokenizers) |
+| **Architectures** | `llama` (Llama 2/3, TinyLlama, SmolLM, Mistral-style), `qwen2`, `qwen3`, `gemma2` (Gemma 2), `phi3` (Phi-3.5, Phi-4-mini; context capped at 4096) |
+| **Quantization** | F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q8_1, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS, TQ1_0, TQ2_0, MXFP4 |
+| **Tokenizers** | SentencePiece and byte-level BPE (GPT-2, Llama 3, Qwen, SmolLM, GPT-4o pre-tokenizers) |
+| **LoRA** | llama.cpp GGUF adapters (`--lora`, repeatable, with `--lora-scale`) on attention, feed-forward and output matrices; same result as llama.cpp's `--lora-scaled` |
+| **Files** | Single GGUF files and split models from `llama-gguf-split` (`name-00001-of-0000N.gguf`; pass any part, the others are found next to it) |
 
 Anything else is refused with an error message when the model is opened.
 ssd-llm never runs a model it cannot evaluate exactly: unsupported
-architectures, quantization formats (IQ1/IQ2/IQ3, TQ, MXFP4), mixture-of-experts
-models, split GGUF files and files containing tensors the engine does not
+architectures, quantization formats (e.g. NVFP4), mixture-of-experts
+models and files containing tensors the engine does not
 apply all fail up front instead of producing wrong text.
 
 ## Correctness
@@ -160,7 +245,9 @@ SSD_LLM_TEST_MODELS=refs cargo test --release --test reference
 
 This has been run for Llama 3.2 1B, TinyLlama 1.1B, SmolLM2 135M, Qwen2.5
 0.5B, Qwen3 0.6B and the tinyllamas story models, covering every quantization
-format listed above. The largest difference seen was 0.0009 in log-probability.
+format listed above. The largest difference seen was 0.0011 in log-probability.
+Gemma 2 2B IT, Phi-3.5-mini-instruct and Phi-4-mini-instruct (all Q4_K_M) are
+verified the same way, with largest differences of 0.0028, 0.0001 and 0.0012.
 
 The reference is produced from an F32 copy of each model with llama.cpp's
 flash attention off and an F32 KV cache. llama.cpp's defaults trade a little
@@ -168,8 +255,12 @@ accuracy for speed, and comparing against those would hide real errors.
 
 ## How it works
 
-1. The GGUF file is memory-mapped. Weights stay in their quantized form; each
-   matrix row is decoded into a small per-thread buffer just before it is used.
+1. The GGUF file is memory-mapped. Weights stay in their quantized form. When
+   generating one token, NEON kernels multiply the common formats (Q4_0, Q5_0,
+   Q8_0, Q4_K, Q5_K, Q6_K) without decoding rows to memory; other formats
+   decode each row into a small per-thread buffer just before use. A prompt
+   decodes small tiles of rows and multiplies each tile with all prompt
+   tokens at once (Accelerate `cblas_sgemm` on macOS).
 2. Layers are pinned in RAM from the first one onward until the memory budget
    is used up. The rest are streamed: the OS is asked to read a layer ahead of
    time and to drop it again once it has been applied.
@@ -183,16 +274,19 @@ accuracy for speed, and comparing against those would hide real errors.
 Working and tested: everything described above.
 
 In the source tree but **not connected to inference**: the Metal GPU kernels,
-LoRA adapters, mixture-of-experts routing, the vision encoder, paged /
+mixture-of-experts routing, the vision encoder, paged /
 quantized / memory-mapped KV caches, sliding-window attention, tensor
 parallelism and continuous batching. They have unit tests of their own but the
 engine does not call them, so the command-line flags that used to announce
 them have been removed.
 
-Next steps, in order: faster quantized kernels and a GPU path, more
-architectures (Gemma, Phi), mixture-of-experts models (the case where
-streaming from SSD pays off most, because only a few experts are read per
-token), split GGUF files.
+Not supported yet: Gemma 3 (implemented, but one test prompt differs from
+llama.cpp by more than the tolerance, so it stays refused) and
+mixture-of-experts models.
+
+Next steps, in order: faster quantized kernels and a GPU path, Gemma 3,
+mixture-of-experts models (the case where streaming from SSD pays off most,
+because only a few experts are read per token).
 
 ## Prior art
 
