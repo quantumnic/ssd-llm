@@ -24,7 +24,39 @@ quantization format, the token probabilities match the reference to within
   not for chat.
 - The GPU is not used for inference yet (see [Status](#status)).
 
-## Installation
+## Install
+
+### Prebuilt binaries
+
+When a version is released, the [Releases page](https://github.com/quantumnic/ssd-llm/releases)
+is meant to carry `ssd-llm-<version>-<target>.tar.gz` archives (binary, README,
+LICENSE) plus a `.sha256` file each, for `aarch64-apple-darwin`,
+`x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu`. The release
+workflow is in `.github/workflows/release.yml`; check the Releases page to see
+whether a release has been published yet.
+
+```bash
+shasum -a 256 -c ssd-llm-<version>-<target>.tar.gz.sha256
+tar -xzf ssd-llm-<version>-<target>.tar.gz
+./ssd-llm-<version>-<target>/ssd-llm --version
+```
+
+The macOS binaries are **not code-signed or notarized**, so Gatekeeper blocks
+a downloaded binary at first launch. Either remove the quarantine flag
+(`xattr -d com.apple.quarantine ssd-llm`) or build from source, which produces
+a binary that runs without any warning.
+
+### Homebrew
+
+There is no published tap. The repository carries a formula that builds the
+tagged source with cargo; once a release tag exists and its `sha256` has been
+filled in (see the comment in the file), install it from a checkout:
+
+```bash
+brew install --formula ./packaging/homebrew/ssd-llm.rb
+```
+
+### From source
 
 You need [Rust](https://www.rust-lang.org/tools/install):
 
@@ -125,6 +157,48 @@ How the server behaves:
 - JSON mode and tool calls are best-effort: the model is prompted for them and
   its output is parsed afterwards; output is not constrained to a schema. Use
   `grammar` when you need a guarantee.
+
+### Configuration file
+
+`ssd-llm serve` reads `ssd-llm.toml` from the current directory, else
+`~/.config/ssd-llm/ssd-llm.toml`; `$SSD_LLM_CONFIG` names a file explicitly.
+`ssd-llm config --init` writes a template. For `serve`, these keys are used
+and command-line flags override them:
+
+```toml
+[model]
+path = "/Users/you/models/model.gguf"   # used when no model argument is given
+memory_budget = "8G"
+
+[server]
+host = "127.0.0.1"
+port = 11434
+```
+
+With that file in place, `ssd-llm serve` needs no arguments. Use an absolute
+`path`: a relative one is resolved against the directory the server starts in.
+
+Other keys (`[inference]`, `[paths]`, `draft_model`) are parsed and shown by
+`ssd-llm config`, but `run`, `chat` and `serve` do not read them; sampling
+settings come from command-line flags or from each API request.
+
+## Run as a service
+
+These files are provided in `packaging/`; nothing is installed for you.
+
+- **macOS, launchd:** `packaging/launchd/com.ssd-llm.server.plist` is a user
+  LaunchAgent that runs `ssd-llm serve <model> --port 11434`, logs to
+  `~/Library/Logs/ssd-llm.log` and restarts after a crash. Edit the paths, then
+  follow [packaging/launchd/README.md](packaging/launchd/README.md).
+- **Linux, systemd:** `packaging/systemd/ssd-llm.service` is a user unit
+  (`systemctl --user enable --now ssd-llm`; logs via `journalctl --user -u ssd-llm`).
+  The install steps are at the top of the file.
+- **Homebrew:** the formula in `packaging/homebrew/` defines a service, so
+  `brew services start ssd-llm` runs `ssd-llm serve` with the model taken from
+  the config file above (`~/.config/ssd-llm/ssd-llm.toml`).
+
+The server has no authentication; keep `host` at `127.0.0.1` unless the
+network is trusted.
 
 ## Supported models
 
